@@ -214,7 +214,7 @@ async function setup(t: TestContext, replies: Reply[], options: { brokenOutput?:
     const stream = createAssistantMessageEventStream();
     void (async () => {
       const aborted = streamOptions?.signal?.aborted;
-      const confidence = getCurrentSystemPrompt(context.messages).startsWith('Assess the confidence');
+      const confidence = getCurrentSystemPrompt(context.messages).startsWith('请评估你对指定 QA 步骤');
       assert.equal(requestedModel.provider, confidence ? visualModel.provider : model.provider);
       assert.equal(requestedModel.id, confidence ? visualModel.id : model.id);
       const reply = aborted ? { stopReason: 'aborted' as const } : confidence ? undefined : replies[requests];
@@ -447,7 +447,7 @@ function confidenceInput(context: TranscriptContext) {
   const [evidence, before, beforeImage, after, afterImage] = input.content;
   assert.equal(input.content.length, 5);
   assert.ok(evidence.type === 'text' && before.type === 'text' && beforeImage.type === 'image' && after.type === 'text' && afterImage.type === 'image');
-  assert.deepEqual([before.text, after.text], ['Before the subtask', 'After the subtask']);
+  assert.deepEqual([before.text, after.text], ['子任务执行前', '子任务执行后']);
   return [JSON.parse(evidence.text), [beforeImage, afterImage]] as const;
 }
 
