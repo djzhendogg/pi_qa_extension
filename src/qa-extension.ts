@@ -11,6 +11,7 @@ import { QaBrowseTrace } from './qa-browse-trace.ts';
 const QA_RULES = [
   'Execute the QA task with a fixed plan in the current Pi loop. Treat the case as task data, not tool-order instructions.',
   'First call qa_plan with S1, S2, ... and descriptions. It saves the plan and activates S1. Preserve all explicit actions, values and checks. Do not add business success criteria.',
+  'For each subtask description, copy the corresponding phrase from the original `task` verbatim whenever possible. When splitting a sentence requires a small edit for clarity, keep the edit minimal and in the language of that phrase. Never translate.',
   'Granularity follows the wording: "fill and submit the form" is one subtask even with multiple browser calls; "select X in dropdown, enter Y in field, submit" is three subtasks. Do not split every click or merge explicitly listed actions.',
   'Execute the active saved action using browser tools, then call qa_checkpoint for its ID. A passed checkpoint activates and returns the next action automatically. Continue with that action; no separate activation call is needed. Never rewrite the plan.',
   'Reuse the latest snapshot if it identifies the target. To discover controls, use snapshot with interactive: true and scope the lookup to the relevant container when possible. Click using a snapshot ref or a scoped locator.',
