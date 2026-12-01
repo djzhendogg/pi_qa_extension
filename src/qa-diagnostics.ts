@@ -128,7 +128,8 @@ export function stripModelImages<T>(messages: readonly T[]): T[] {
 export function qaModelContext<T>(messages: readonly T[]): T[] {
   return stripModelImages(messages).map(message => {
     const result = object(message);
-    if (result?.role !== 'toolResult' || result.toolName !== 'qa_plan' || !('nestedCalls' in result)) return message;
+    if (result?.role !== 'toolResult' || !('nestedCalls' in result) ||
+        (result.toolName !== 'qa_plan' && result.toolName !== 'qa_checkpoint')) return message;
     const { nestedCalls: _nestedCalls, ...visible } = result;
     return visible as T;
   });
@@ -138,7 +139,7 @@ export function qaModelContext<T>(messages: readonly T[]): T[] {
 export class QaDiagnostics {
   readonly directory: string;
   private readonly baselineId: string;
-  private target: CaptureTarget | undefined;
+  private target: (CaptureTarget & { pageObserved: boolean }) | undefined;
   private baselineTab?: string | number;
   private baselineTabsTool?: string;
   private imageSequence = 0;
@@ -260,9 +261,13 @@ export class QaDiagnostics {
       const action = /(?:^|[_:.-])tabs$/.test(event.toolName) ? event.input.action ?? 'list' : undefined;
       if (action === 'close') {
         if (event.input.tab === this.target?.tab) this.target = undefined;
-      } else if (action === undefined || action === 'new') {
+      } else if ((action === undefined && !/(?:^|[_:.-])status$/.test(event.toolName)) || action === 'new') {
         const tab = outputTab(event);
-        if (tab !== undefined && !this.isBaselineTab(tab)) this.target = { tool: screenshot.name, tab };
+        if (tab !== undefined && !this.isBaselineTab(tab)) {
+          const pageObserved = action !== 'new' ||
+            (typeof event.input.url === 'string' && /^https?:\/\//i.test(event.input.url));
+          this.target = { tool: screenshot.name, tab, pageObserved };
+        }
       }
     }
     const images = event.content.filter(block => block.type === 'image');
@@ -299,10 +304,24 @@ export class QaDiagnostics {
     return this.trackCapture(this.takeScreenshot(revision, parentId, ctx, this.target));
   }
 
+  get hasBaselineTarget(): boolean {
+    return this.target?.pageObserved === true;
+  }
+
   captureBaseline(parentId: string, ctx: CaptureContext): Promise<DiagnosticImage | undefined> {
-    return this.trackCapture(this.target
-      ? this.takeScreenshot(0, parentId, ctx, this.target)
-      : this.takeBlankBaseline(parentId, ctx));
+    return this.trackCapture(this.takeBaseline(parentId, ctx));
+  }
+
+  private async takeBaseline(parentId: string, ctx: CaptureContext): Promise<DiagnosticImage | undefined> {
+    if (this.target?.pageObserved) {
+      try {
+        const image = await this.takeScreenshot(0, parentId, ctx, this.target);
+        if (image) return image;
+      } catch (error) {
+        this.log('capture_failed', String(error));
+      }
+    }
+    return await this.takeBlankBaseline(parentId, ctx);
   }
 
   private trackCapture(capture: Promise<DiagnosticImage | undefined>): Promise<DiagnosticImage | undefined> {

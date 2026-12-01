@@ -132,8 +132,10 @@ async function setup(t: TestContext, replies: Reply[], options: { brokenOutput?:
         const index = screenshotCalls.length;
         screenshotCalls.push(params);
         lifecycle.push('screenshot');
-        options.captureStarted?.();
-        await options.captureWait;
+        if (index > 0) {
+          options.captureStarted?.();
+          await options.captureWait;
+        }
         await options.beforeScreenshot?.(params.tab, index);
         if (options.screenshots === 'error') throw new Error('Screenshot backend unavailable');
         const data = options.visual ? Buffer.concat([Buffer.from(png, 'base64'), Buffer.from([index])]).toString('base64') : png;
@@ -172,7 +174,9 @@ async function setup(t: TestContext, replies: Reply[], options: { brokenOutput?:
         return { content: [{ type: 'text', text: JSON.stringify(payload) }], details: {}, structuredContent: payload };
       }
       if (options.visual && params.action === 'new') {
-        assert.ok(typeof params.id === 'string');
+        if (typeof params.id !== 'string') {
+          return { content: [{ type: 'text', text: '{"tab":"empty"}' }], details: {} };
+        }
         baselineId = params.id;
         if (options.baselineOpenError) return { content: [{ type: 'text', text: 'Open result lost' }], details: {}, isError: true };
         return { content: [{ type: 'text', text: JSON.stringify({ tab: 'baseline', id: baselineId }) }], details: {} };
@@ -362,24 +366,53 @@ test('QA requests replace Pi coding instructions and retain case, progress, and 
   assert.match(getCurrentSystemPrompt(env.contexts[2].messages), /"subtask_id":"S1"/);
 });
 
+test('baseline waits for the working page and blocks the next action until captured', async t => {
+  let start!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const openEmpty = call('mcp__browse__tabs', 'open-empty', { action: 'new' });
+  const env = await setup(t, [
+    { calls: [plan(), openEmpty] },
+    { calls: [navigate()] },
+    { calls: [browser('first'), checkpoint(), finish()] },
+  ], {
+    visual: 'ready',
+    beforeScreenshot(_tab, index) {
+      if (index !== 0) return;
+      start();
+      return wait;
+    },
+  });
+  const running = env.run();
+  try {
+    await Promise.race([started, running]);
+    assert.deepEqual(env.screenshotCalls, [{ tab: 'chrome:7', format: 'png' }]);
+    assert.deepEqual(env.actions, ['navigate']);
+  } finally {
+    release();
+    await running;
+  }
+  assert.deepEqual(env.actions, ['navigate', 'first']);
+  assert.equal(env.screenshotCalls.length, 2);
+  assert.ok(existsSync(join(env.dir, 'qa-diagnostics', env.reports()[0].run_id, 'baseline.png')));
+  assert.ok(!env.lifecycle.includes('close-baseline'));
+});
+
 test('confidence waits for both images in the background and shares adjacent checkpoint images', async t => {
   const url_before = 'https://example.com/form';
   const url_after = 'https://example.com/saved';
-  let release!: () => void, releaseBaseline!: () => void, releaseCapture!: () => void, secondCheckpoint!: () => void;
+  let release!: () => void, releaseCapture!: () => void, secondCheckpoint!: () => void;
   const wait = new Promise<void>(resolve => { release = resolve; });
-  const waitForBaseline = new Promise<void>(resolve => { releaseBaseline = resolve; });
   const waitForCapture = new Promise<void>(resolve => { releaseCapture = resolve; });
   const continued = new Promise<void>(resolve => { secondCheckpoint = resolve; });
-  let workingCaptures = 0;
   const env = await setup(t, [
     { calls: [plan(2), navigate(), browser('first'), checkpoint('S1', 'passed', [url_before, url_after]), call('mcp__browse__tabs', 'list', { action: 'list' }), call('mcp__browse__status', 'status', {}), browser('second')] },
     { calls: [checkpoint('S2'), finish()] },
   ], {
     visual: 'ready',
-    beforeScreenshot(tab) {
-      if (tab === 'baseline') return waitForBaseline;
-      if (++workingCaptures === 1) return waitForCapture;
-      secondCheckpoint();
+    beforeScreenshot(_tab, index) {
+      if (index === 1) return waitForCapture;
+      if (index === 2) secondCheckpoint();
     },
     async assessConfidence(context) {
       await wait;
@@ -400,7 +433,6 @@ test('confidence waits for both images in the background and shares adjacent che
     assert.equal(pending.url_before, url_before);
     assert.equal(pending.url_after, url_after);
   } finally {
-    releaseBaseline();
     releaseCapture();
     release();
     await running;
@@ -435,7 +467,7 @@ test('confidence waits for both images in the background and shares adjacent che
     .map(name => readFileSync(join(diagnosticsDir, `${name}.png`)).toString('base64')));
   assert.deepEqual(firstImages[1], secondImages[0]);
   assert.deepEqual(env.closeCalls, [{ action: 'close', tab: 'chrome:7' }]);
-  assert.equal(env.lifecycle.filter(event => event === 'close-baseline').length, 1);
+  assert.ok(!env.lifecycle.includes('close-baseline'));
   assert.equal(report.telemetry.llm_calls, 2);
   assert.deepEqual(report.subtask_results.map((result: { confidence_score: number }) => result.confidence_score), [95, 60]);
   assert.doesNotMatch(JSON.stringify(env.contexts), /Observed UI state/);
@@ -546,8 +578,31 @@ for (const missing of ['visual model', 'screenshots', 'screenshot storage'] as c
   assert.equal(report.subtask_results[0].url_after, url);
 });
 
-test('cleans up by the chosen baseline ID after a failed open result', async t => {
+test('uses the blank baseline fallback at the first checkpoint when no working page was observed', async t => {
+  const env = await setup(t, [{ calls: [plan(), checkpoint()] }, { calls: [finish()] }], { visual: 'ready' });
+  await env.run();
+  assert.deepEqual(env.screenshotCalls, [{ tab: 'baseline', format: 'png' }]);
+  assert.equal(env.lifecycle.filter(event => event === 'close-baseline').length, 1);
+  assert.ok(existsSync(join(env.dir, 'qa-diagnostics', env.reports()[0].run_id, 'baseline.png')));
+  assert.doesNotMatch(JSON.stringify(env.contexts), /qa-baseline-|"tab":"baseline"/);
+});
+
+test('uses the blank baseline fallback after a failed working-page capture', async t => {
   const env = await setup(t, [{ calls: [plan(), navigate(), checkpoint(), finish()] }], {
+    visual: 'ready',
+    beforeScreenshot(_tab, index) {
+      if (index === 0) return Promise.reject(new Error('Working tab screenshot failed'));
+    },
+  });
+  await env.run();
+  assert.deepEqual(env.screenshotCalls.map(call => (call as { tab: string }).tab), ['chrome:7', 'baseline', 'chrome:7']);
+  const [report] = env.reports();
+  assert.ok(existsSync(join(env.dir, 'qa-diagnostics', report.run_id, 'baseline.png')));
+  assert.equal(report.reported_verdict, 'passed');
+});
+
+test('cleans up by the chosen baseline ID after a failed open result', async t => {
+  const env = await setup(t, [{ calls: [plan(), checkpoint(), finish()] }], {
     visual: 'ready', baselineOpenError: true,
   });
   await env.run();
@@ -555,7 +610,7 @@ test('cleans up by the chosen baseline ID after a failed open result', async t =
   assert.equal(report.reported_verdict, 'passed');
   assert.equal(report.subtask_results[0].confidence_status, 'failed');
   assert.equal(env.lifecycle.filter(event => event === 'close-baseline').length, 1);
-  assert.deepEqual(env.closeCalls, [{ action: 'close', tab: 'chrome:7' }]);
+  assert.deepEqual(env.closeCalls, []);
 });
 
 test('stage gates reject pre-plan browser, skipped and duplicate checkpoint IDs in a mixed packet', async t => {
@@ -580,7 +635,7 @@ for (const status of ['failed', 'blocked'] as const) test(`${status} checkpoint 
     assessConfidence: () => '{"confidence_score":10,"reasoning":"Access failed.","observation":null}',
   });
   await env.run(); assert.deepEqual(env.actions, ['navigate']);
-  assert.equal(env.screenshotCalls.filter(call => (call as { tab: string }).tab === 'chrome:7').length, 1);
+  assert.equal(env.screenshotCalls.filter(call => (call as { tab: string }).tab === 'chrome:7').length, 2);
   const [report] = env.reports();
   assert.equal(report.reported_verdict, status);
   assert.equal(report.reason, 'Required access unavailable.');
@@ -611,7 +666,7 @@ test('next subtask runs while capture is pending and model screenshots stay bloc
     release();
     await running;
   }
-  assert.equal(env.screenshotCalls.length, 2);
+  assert.equal(env.screenshotCalls.length, 3);
   const imageDir = join(env.dir, 'qa-diagnostics', env.reports()[0].run_id);
   assert.ok(existsSync(join(imageDir, 'checkpoint-001.png')));
   assert.ok(existsSync(join(imageDir, 'checkpoint-002.png')));
@@ -629,9 +684,9 @@ test('abort during failed capture preserves accepted verdict', async t => {
   assert.deepEqual(env.actions, ['navigate']);
 });
 
-for (const screenshots of ['ok', 'error', 'bad-storage'] as const) test(`diagnostics ${screenshots}: one attempt, no image bytes in model/report`, async t => {
+for (const screenshots of ['ok', 'error', 'bad-storage'] as const) test(`diagnostics ${screenshots}: baseline and accepted checkpoint, no image bytes in model/report`, async t => {
   const env = await setup(t, [{ calls: [plan(), navigate(), checkpoint('S1', 'invalid'), checkpoint()] }, { calls: [finish()] }], { screenshots });
-  await env.run(); assert.equal(env.screenshotCalls.length, 1);
+  await env.run(); assert.equal(env.screenshotCalls.length, 2);
   assert.equal(env.reports()[0].reported_verdict, 'passed');
   assert.doesNotMatch(JSON.stringify(env.contexts), /iVBOR|image\/png|qa-diagnostics|checkpoint-001\.png/);
   assert.doesNotMatch(JSON.stringify(env.reports()), /iVBOR|image\/png|qa-diagnostics/);
@@ -723,7 +778,7 @@ for (const status of ['passed', 'failed', 'blocked'] as const) test(`automatic t
   await env.run();
   assert.ok(existsSync(join(env.dir, 'qa-diagnostics', env.reports()[0].run_id, 'checkpoint-001.png')));
   assert.deepEqual(env.closeCalls, [{ action: 'close', tab: 'chrome:7' }]);
-  assert.deepEqual(env.lifecycle, ['screenshot', 'close']);
+  assert.deepEqual(env.lifecycle, ['screenshot', 'screenshot', 'close']);
   assert.deepEqual(env.actions, ['navigate']);
   assert.equal(env.reports()[0].reported_verdict, status);
   assert.equal(env.requests(), 1);
@@ -752,7 +807,7 @@ test('abort during checkpoint diagnostics closes only after capture returns', as
   const env = await setup(t, [{ calls: [plan(), navigate(), checkpoint('S1', 'blocked'), browser('after')] }], { closeTab: 'ok', screenshots: 'ok', captureStarted: started, captureWait: wait });
   const running = env.run(); await captured; assert.equal(env.closeCalls.length, 0);
   const aborting = env.session.abort(); release(); await aborting; await running;
-  assert.deepEqual(env.lifecycle, ['screenshot', 'close']);
+  assert.deepEqual(env.lifecycle, ['screenshot', 'screenshot', 'close']);
   assert.equal(env.reports()[0].reported_verdict, 'blocked');
 });
 
@@ -800,7 +855,7 @@ test('close-only Browse catalog needs no screenshot tool', async t => {
 test('standalone screenshots are denied during active QA work; checkpoint capture still runs', async t => {
   const env = await setup(t, [{ calls: [plan(), navigate(), screenshot(), browser('continue'), checkpoint(), screenshot(), finish()] }], { screenshots: 'ok' });
   await env.run();
-  assert.deepEqual(env.screenshotCalls, [{ tab: 'chrome:7', format: 'png' }]);
+  assert.deepEqual(env.screenshotCalls.map(call => (call as { tab: string }).tab), ['chrome:7', 'chrome:7']);
   assert.deepEqual(env.actions, ['navigate', 'continue']);
   const denied = env.session.messages.filter(m => m.role === 'toolResult' && m.toolName === 'mcp__browse__screenshot');
   assert.equal(denied.length, 2);
@@ -815,7 +870,7 @@ test('nested model screenshot call cannot bypass checkpoint-only gate', async t 
   const wrapped = call('mcp__browse__capture_via_wrapper', 'wrapped', {});
   const env = await setup(t, [{ calls: [plan(), navigate(), wrapped, checkpoint(), finish()] }], { screenshots: 'ok' });
   await env.run();
-  assert.deepEqual(env.screenshotCalls, [{ tab: 'chrome:7', format: 'png' }]);
+  assert.deepEqual(env.screenshotCalls.map(call => (call as { tab: string }).tab), ['chrome:7', 'chrome:7']);
   const result = env.session.messages.find(m => m.role === 'toolResult' && m.toolName === wrapped.name);
   assert.ok(result?.role === 'toolResult' && result.isError);
   assert.equal(env.reports()[0].reported_verdict, 'passed');
@@ -885,7 +940,7 @@ test('tabs list with an unrelated tab never redirects checkpoint capture or term
   const list = call('mcp__browse__tabs', 'list', { action: 'list', tab: 999 });
   const env = await setup(t, [{ calls: [plan(), navigate(), list, checkpoint(), finish()] }], { closeTab: 'ok', screenshots: 'ok' });
   await env.run();
-  assert.deepEqual(env.screenshotCalls, [{ tab: 'chrome:7', format: 'png' }]);
+  assert.deepEqual(env.screenshotCalls.map(call => (call as { tab: string }).tab), ['chrome:7', 'chrome:7']);
   assert.deepEqual(env.closeCalls, [{ action: 'close', tab: 'chrome:7' }]);
   assert.equal(env.reports()[0].reported_verdict, 'passed');
 });

@@ -20,6 +20,7 @@ const QA_RULES = [
   'For click, fill, and type, identify exactly one intended element using a snapshot ref, an observed test ID, or a locator scoped to the relevant container. For dropdown options, scope to the open menu. If multiple elements match, narrow by container, label, or text. Use nth only when the scenario identifies the target by position.',
   'Screenshots for QA diagnostics are captured automatically. Do not call screenshot directly or through another tool.',
   'Work in tabs you opened for this case or that the user supplied. Use the tab ID returned by your opening or navigation call.',
+  'Open or observe the initial page in a standalone Browse tool call. Wait for its result before issuing more Browse calls so diagnostics can capture the starting state.',
   'Use the latest browser result to confirm the current action. Do not recheck previous work without an explicit task requirement or concrete contradictory state. No invented final checks.',
   'When you already read DOM or the page URL inside Browse execute, return the observed snapshot or URL in that call. Do not add a browser call just for diagnostics.',
   'Call qa_checkpoint with the active subtask_id, status, and the page URLs observed immediately before and after the active action. Use the same URL in both fields if it stayed unchanged, and null for any URL you could not observe. Use the existing Browse results and do not guess from the scenario URL or navigation arguments.',
@@ -49,7 +50,7 @@ export default function qaExtension(pi: ExtensionAPI): void {
   let diagnostics: QaDiagnostics | undefined;
   let confidence: QaConfidence | undefined;
   let browseTrace: QaBrowseTrace | undefined;
-  let previousScreenshot: Promise<DiagnosticImage | undefined> = Promise.resolve(undefined);
+  let previousScreenshot: Promise<DiagnosticImage | undefined> | undefined;
   let cleanup: QaTabCleanup | undefined;
   let qaToolContext: { id: string; ctx: ExtensionToolContext } | undefined;
   let startupError: string | undefined;
@@ -74,7 +75,7 @@ export default function qaExtension(pi: ExtensionAPI): void {
     cleanup = new QaTabCleanup(log);
     confidence = new QaConfidence(log);
     browseTrace = new QaBrowseTrace();
-    previousScreenshot = Promise.resolve(undefined);
+    previousScreenshot = undefined;
     qaToolContext = undefined;
     startupError = undefined;
     lastOutcome = 'completed';
@@ -120,7 +121,7 @@ export default function qaExtension(pi: ExtensionAPI): void {
     diagnostics = undefined;
     confidence = undefined;
     browseTrace = undefined;
-    previousScreenshot = Promise.resolve(undefined);
+    previousScreenshot = undefined;
     cleanup = undefined;
     qaToolContext = undefined;
     startupError = undefined;
@@ -241,7 +242,7 @@ export default function qaExtension(pi: ExtensionAPI): void {
     if (run && event.isError) run.telemetry.tool_errors++;
   });
 
-  pi.on('tool_result', event => {
+  pi.on('tool_result', async event => {
     if (!run || !diagnostics) return;
     const tools = pi.getAllTools();
     if (!isScreenshot(event.toolName) && !diagnostics.isBaselineTabCall(event) && !diagnostics.observedBaselineTab(event)) {
@@ -249,6 +250,10 @@ export default function qaExtension(pi: ExtensionAPI): void {
     }
     const filtered = diagnostics.observe(event, tools);
     browseTrace?.observe(filtered ? { ...event, content: filtered.content } : event);
+    if (!previousScreenshot && qaToolContext && diagnostics.hasBaselineTarget) {
+      previousScreenshot = diagnostics.captureBaseline(qaToolContext.id, qaToolContext.ctx);
+      await previousScreenshot;
+    }
     return filtered;
   });
 
@@ -274,7 +279,6 @@ export default function qaExtension(pi: ExtensionAPI): void {
       if (run) qaToolContext = { id, ctx };
       try {
         requireRun().plan(params);
-        previousScreenshot = diagnostics!.captureBaseline(id, ctx);
         return toolResult();
       }
       catch (error) { return toolResult(error); }
@@ -297,7 +301,11 @@ export default function qaExtension(pi: ExtensionAPI): void {
         const current = requireRun();
         const { revision, evidence } = current.checkpoint(params);
         const browserEvidence = browseTrace!.finish();
-        const before = previousScreenshot;
+        if (!previousScreenshot && !signal?.aborted) {
+          previousScreenshot = diagnostics!.captureBaseline(id, ctx);
+          await previousScreenshot;
+        }
+        const before = previousScreenshot ?? Promise.resolve(undefined);
         const after = signal?.aborted ? Promise.resolve(undefined) : diagnostics!.capture(revision, id, ctx);
         previousScreenshot = after;
         confidence?.enqueue(current, revision, { ...evidence, ...browserEvidence }, before, after, ctx);
