@@ -250,7 +250,8 @@ export default function qaExtension(pi: ExtensionAPI): void {
     }
     const filtered = diagnostics.observe(event, tools);
     browseTrace?.observe(filtered ? { ...event, content: filtered.content } : event);
-    if (!previousScreenshot && qaToolContext && diagnostics.hasBaselineTarget) {
+    // Let nested Browse calls release Pi's tool queue before starting the capture.
+    if (!event.parentToolCallId && !run.isTerminal && !previousScreenshot && qaToolContext && diagnostics.hasBaselineTarget) {
       previousScreenshot = diagnostics.captureBaseline(qaToolContext.id, qaToolContext.ctx);
       await previousScreenshot;
     }

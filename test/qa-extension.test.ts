@@ -147,6 +147,15 @@ async function setup(t: TestContext, replies: Reply[], options: { brokenOutput?:
       },
     }));
     if (options.screenshots) customTools.push(defineTool({
+      name: 'mcp__browse__navigate_via_wrapper', label: 'Nested navigation', description: 'Fixture for nested Browse navigation',
+      parameters: Type.Object({}),
+      async execute(_id, _params, _signal, _update, ctx) {
+        const outcome = await ctx.executeTool('mcp__browse__navigate', { tab: 'chrome:7' });
+        lifecycle.push('navigation-wrapper-returned');
+        return { ...outcome.result, isError: outcome.isError };
+      },
+    }));
+    if (options.screenshots) customTools.push(defineTool({
       name: 'mcp__browse__capture_via_wrapper', label: 'Nested capture test', description: 'Fixture for nested screenshot calls',
       parameters: Type.Object({}),
       async execute(_id, _params, _signal, _update, ctx) {
@@ -396,6 +405,18 @@ test('baseline waits for the working page and blocks the next action until captu
   assert.equal(env.screenshotCalls.length, 2);
   assert.ok(existsSync(join(env.dir, 'qa-diagnostics', env.reports()[0].run_id, 'baseline.png')));
   assert.ok(!env.lifecycle.includes('close-baseline'));
+});
+
+test('baseline waits for the outer Browse call with a sequential nested tool queue', async t => {
+  const nestedNavigate = call('mcp__browse__navigate_via_wrapper', 'nested-navigate', {});
+  const env = await setup(t, [
+    { calls: [plan(), nestedNavigate] },
+    { calls: [browser('first'), checkpoint(), finish()] },
+  ], { screenshots: 'ok' });
+  env.session.agent.toolExecution = 'sequential';
+  await env.run();
+  assert.deepEqual(env.lifecycle, ['navigation-wrapper-returned', 'screenshot', 'screenshot']);
+  assert.equal(env.reports()[0].reported_verdict, 'passed');
 });
 
 test('confidence waits for both images in the background and shares adjacent checkpoint images', async t => {
