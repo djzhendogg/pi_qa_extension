@@ -16,26 +16,54 @@ export function identifiableSelector(selector: string): boolean {
   }
   chain.push(selector.slice(start).trim());
   while (chain.length > 1 && /^(?:nth=-?\d+|visible=(?:true|false))$/.test(chain.at(-1)!)) chain.pop();
-  let target = chain.at(-1) ?? '';
+  const target = chain.at(-1) ?? '';
   if (/^(?:internal:)?role=/.test(target)) return /\[name=(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+')s?\]/.test(target);
   if (/^internal:(?:text|label)=/.test(target)) return /^internal:(?:text|label)=(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+')s$/.test(target);
   if (/^(?:text|label|testid)=\S/.test(target)) return true;
   if (/^internal:testid=/.test(target)) return /\[data-testid=(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+')s\]/.test(target);
-  // CSS descendant/combinator selectors also need identity on the leaf compound.
-  start = 0; quote = ''; brackets = 0;
-  for (let i = 0; i < target.length; i++) {
-    const c = target[i];
-    if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
-    if (c === '"' || c === "'") quote = c;
-    else if (c === '[' || c === '(') brackets++;
-    else if (c === ']' || c === ')') brackets--;
-    else if (!brackets && /[\s>+~]/.test(c)) start = i + 1;
+  if (/^internal:attr=/.test(target)) return /^internal:attr=\[(?:title|placeholder|alt)=(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+')s\]$/.test(target);
+
+  // Only positive identity on the final CSS compound counts. Attribute values
+  // and pseudo-class arguments can themselves contain selector-like text.
+  const css = target.replace(/^css=/, '');
+  if (/^[\w:-]+=/.test(css)) return false;
+  const tokens = /\\.|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[(?:\\.|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\]"'\\])*\]|\/\*[\s\S]*?\*\/|\|\||[.#][\w-]+|[\s\S]/g;
+  const exactAttribute = /^\[\s*(?:id|data-[\w-]+|href|aria-label|aria-labelledby|name|title|placeholder|alt|for)\s*=\s*(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+'|-?[_a-zA-Z][\w-]*)\s*\]$/;
+  let depth = 0;
+  let identity = false;
+  for (const [token] of css.matchAll(tokens)) {
+    if (token === '(') depth++;
+    else if (token === ')') depth--;
+    else if (depth === 0) {
+      if (token === ',' || token === '[' || token === ']') return false;
+      if (token === '||' || /^[\s>+~]$/.test(token)) identity = false;
+      else if (/^[.#][\w-]+$/.test(token) || exactAttribute.test(token)) identity = true;
+    }
   }
-  target = target.slice(start);
-  return /^(?:[\w*-]+)?#[\w-]+/.test(target)
-    || /\[(?:id|data-[\w-]+|href|aria-label|name)\s*=\s*(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+')\]/.test(target);
+  return depth === 0 && identity;
 }
 export const targetFailure = 'QA_REPLAY_UNCONFIRMED_TARGET:';
+
+// Shared by top-level preflights and the in-script guard. This only retries reads.
+async function targetCountCheck(locator: { count(): Promise<number> }, timeout: unknown): Promise<1 | string> {
+  const limit = typeof timeout === 'number' && timeout >= 0 ? Math.min(timeout, 5000) : 5000;
+  const deadline = Date.now() + limit;
+  for (;;) {
+    const count = await locator.count();
+    if (count === 1) return 1;
+    const remaining = deadline - Date.now();
+    if (count !== 0 || remaining <= 0) {
+      const waited = count === 0 ? ' after waiting up to ' + limit + ' ms' : '';
+      return 'selector matched ' + count + waited + ', expected exactly one';
+    }
+    await new Promise(resolve => setTimeout(resolve, Math.min(100, remaining)));
+  }
+}
+
+export function targetCheckScript(selector: string, timeout: unknown): string {
+  return 'return await (' + targetCountCheck.toString() + ')(page.locator(' + JSON.stringify(selector)
+    + '), ' + (JSON.stringify(timeout) ?? 'undefined') + ');';
+}
 
 export function actionSelectors(operation: string, input: Record<string, unknown>): unknown[] {
   if (operation === 'drag') return [input.from, input.to].map(value =>
@@ -55,19 +83,27 @@ export function guardedExecute(code: string): string {
   return `const __qaReplayGuard = (() => {
     const identifiable = ${identifiableSelector.toString()};
     const selectors = ${actionSelectors.toString()};
+    const check = ${targetCountCheck.toString()};
     let failure = '';
     const stop = reason => { failure = ${JSON.stringify(targetFailure)} + reason; throw new Error(failure); };
+    const confirm = async (locator, timeout) => {
+      if (locator._ref || typeof locator._selector !== 'string' || !identifiable(locator._selector)) {
+        stop('locator has no verifiable identity');
+      }
+      let result;
+      try { result = await check(locator, timeout); }
+      catch (error) { stop('could not check locator ' + locator._selector + ': ' + String(error)); }
+      if (result !== 1) stop(result + ': ' + locator._selector);
+    };
     const prototype = Object.getPrototypeOf(page.locator(':root'));
     const methods = ['click','dblclick','fill','clear','type','pressSequentially','press','selectOption','check','uncheck','setChecked','hover','dragTo','setInputFiles','tap','focus','blur','dispatchEvent','scrollIntoViewIfNeeded'];
     for (const name of methods) {
       const original = prototype[name];
       if (typeof original !== 'function') continue;
       prototype[name] = async function (...args) {
-        if (this._ref || !identifiable(this._selector || '')) stop('locator has no verifiable identity');
-        if (await this.count() !== 1) stop('locator must match exactly one target: ' + this._selector);
-        if (name === 'dragTo' && args[0]) {
-          if (args[0]._ref || !identifiable(args[0]._selector || '') || await args[0].count() !== 1) stop('drag destination is unconfirmed');
-        }
+        const timeout = args.at(-1)?.timeout;
+        await confirm(this, timeout);
+        if (name === 'dragTo' && args[0]) await confirm(args[0], timeout);
         return original.apply(this, args);
       };
     }
@@ -77,8 +113,8 @@ export function guardedExecute(code: string): string {
       const original = pageMethods[name];
       if (typeof original !== 'function') continue;
       pageMethods[name] = async function (selector, ...args) {
-        if (!identifiable(selector || '')) stop('page action has no verifiable locator');
-        if (await this.locator(selector).count() !== 1) stop('page locator must match exactly one target');
+        if (typeof selector !== 'string') stop('page action has no verifiable locator');
+        await confirm(this.locator(selector), args.at(-1)?.timeout);
         return original.call(this, selector, ...args);
       };
     }
@@ -92,8 +128,8 @@ export function guardedExecute(code: string): string {
         if (args.id !== undefined || args.group !== undefined || args.tabs !== undefined) stop('browse operation has unsupported tab addressing');
         if (args.ref) stop('browse operation uses an unresolved snapshot ref');
         for (const selector of selectors(name, args)) {
-          if (typeof selector !== 'string' || !identifiable(selector)) stop('browse action has no verifiable locator');
-          if (await page.locator(selector).count() !== 1) stop('browse locator must match exactly one target');
+          if (typeof selector !== 'string') stop('browse action has no verifiable locator');
+          await confirm(page.locator(selector), args.timeout);
         }
         const result = await original.call(this, args);
         if ((name === 'tabs' && args.action === 'new' || name === 'navigate') && result && result.tab !== undefined) allowedTabs.add(String(result.tab));

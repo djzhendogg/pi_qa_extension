@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { outputTab } from './qa-diagnostics.ts';
 import { BrowseTransport } from './browse-transport.ts';
 import type { BrowseResult, RecordedCall, RecordedResult, Trajectory, Tab } from './qa-trajectory.ts';
-import { guardedExecute, identifiableSelector, actionSelectors, unsupportedScript, targetFailure } from './qa-replay-targets.ts';
+import { guardedExecute, identifiableSelector, actionSelectors, unsupportedScript, targetCheckScript, targetFailure } from './qa-replay-targets.ts';
 
 function object(value: unknown): value is Record<string, any> { return !!value && typeof value === 'object' && !Array.isArray(value); }
 export function readTrajectory(path: string): Trajectory {
@@ -161,10 +161,12 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
       const unsupported = unsupportedScript(code);
       if (unsupported) throw new Error(`${call.toolCallId}: ${unsupported}`);
     }
-    const selectors = actionSelectors(call.operation, input);
-    if (selectors.some(selector => typeof selector !== 'string' || !identifiableSelector(selector))) {
-      throw new Error(`Unconfirmed target for ${call.toolCallId}: selector has no verifiable identity`);
-    }
+    const selectors = actionSelectors(call.operation, input).map(selector => {
+      if (typeof selector !== 'string' || !identifiableSelector(selector)) {
+        throw new Error(`Unconfirmed target for ${call.toolCallId}: selector has no verifiable identity`);
+      }
+      return selector;
+    });
     const resolveTab = async (alias: string): Promise<Tab> => {
       if (!tabs.has(alias)) {
         const opened = await invoke('tabs', { action: 'new' });
@@ -195,9 +197,11 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
     for (const selector of selectors) {
       if (!tools.has('execute')) throw new Error('Browse execute unavailable for target verification');
       const check = await transport.call('execute', { tab: input.tab,
-        code: `return await page.locator(${JSON.stringify(selector)}).count();` });
-      const count = resultValue(check);
-      if (check.isError || count !== 1) throw new Error(`Unconfirmed target for ${call.toolCallId}: selector matched ${JSON.stringify(count)}, expected exactly one`);
+        code: targetCheckScript(selector, input.timeout) });
+      const result = resultValue(check);
+      if (check.isError || result !== 1) {
+        throw new Error(`Unconfirmed target for ${call.toolCallId} (${selector}): ${String(result)}`);
+      }
     }
     if (call.operation === 'execute') {
       const key = typeof input.code === 'string' ? 'code' : 'script';

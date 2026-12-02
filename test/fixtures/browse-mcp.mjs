@@ -6,10 +6,20 @@ let nextTab = 100;
 let created = Number(process.env.CREATED_ID || 7000);
 const selected = [];
 const image = { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII=' };
+const counts = new Map();
 class Locator {
   constructor(selector) { this._selector = selector; }
-  async count() { return this._selector.includes('Missing') || this._selector.includes('WrongName') ? 0 : this._selector.endsWith('nth=0') ? 1 : this._selector.includes('Ambiguous') ? 2 : 1; }
-  async click() { selected.push(this._selector); return true; }
+  async count() {
+    const selector = this._selector;
+    if (selector.includes('Missing') || selector.includes('WrongName')) return 0;
+    if (selector.includes('Late')) {
+      const attempts = (counts.get(selector) ?? 0) + 1;
+      counts.set(selector, attempts);
+      if (attempts < 3) return 0;
+    }
+    return selector.endsWith('nth=0') ? 1 : selector.includes('Ambiguous') ? 2 : 1;
+  }
+  async click() { return click(this._selector); }
   async fill(value) { selected.push(value); }
   async waitFor() { await Promise.resolve(); }
   locator(child) { return locator(this._selector + ' >> ' + child); }
@@ -17,6 +27,13 @@ class Locator {
   async getAttribute() { return '/orders/' + created; }
 }
 function locator(selector) { return new Locator(selector); }
+function click(selector) {
+  if (selector.includes('Late') && (counts.get(selector.replace(/ >> nth=0$/, '')) ?? 0) < 3) {
+    throw new Error('Clicked before the target appeared');
+  }
+  selected.push(selector);
+  return true;
+}
 class Page {
   constructor() { this._tab = 100; }
   locator(selector) { return locator(selector); }
@@ -28,6 +45,7 @@ class Page {
   async screenshot() { return image; }
 }
 const page = new Page();
+const prototypes = [Page.prototype, Locator.prototype].map(prototype => [prototype, Object.getOwnPropertyDescriptors(prototype)]);
 for await (const line of createInterface({ input: process.stdin })) {
   const req = JSON.parse(line);
   if (!('id' in req)) continue;
@@ -52,7 +70,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       else if (name === 'execute') {
         value = await vm.runInNewContext(`(async () => { ${args.code} })()`, { page, browse: {
           async snapshot(input) { return { tab: input.tab }; },
-          async click(input) { selected.push(input.selector); return true; },
+          async click(input) { return click(input.selector); },
           async press(input) { selected.push(input.key); return true; },
           async drag(input) { selected.push(input.from, input.to); return true; },
           async navigate(input) { selected.push(input.tab); return input; },
@@ -61,9 +79,17 @@ for await (const line of createInterface({ input: process.stdin })) {
         }, selected, created, ref() { throw new Error('stale ref executed'); }, setTimeout });
       } else if (args.error) throw new Error('returned Browse timeout');
       else if (name === 'navigate') value = { tab: args.tab ?? nextTab++, url: args.url };
-      else value = { tab: args.tab, selected: args.selector, waited: name === 'wait_for' };
+      else {
+        if (name === 'click') click(args.selector);
+        value = { tab: args.tab, selected: args.selector, waited: name === 'wait_for' };
+      }
       result = { content: value === image ? [image] : [{ type: 'text', text: JSON.stringify(value) ?? 'undefined' }], isError: false };
     } catch (error) { result = { content: [{ type: 'text', text: error.message }], isError: true }; }
+    finally {
+      if (name === 'execute') {
+        for (const [prototype, descriptors] of prototypes) Object.defineProperties(prototype, descriptors);
+      }
+    }
   }
   process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result }) + '\n');
 }

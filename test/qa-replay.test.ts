@@ -79,7 +79,7 @@ test('status mismatches in both directions continue to the final call', t => {
   assert.equal(r.report.steps[2].execution, 'responded');
 });
 
-for (const input of [{ tab: 7, ref: 'e12' }, { tab: 7, selector: 'role=button[name="Missing"]' }, { tab: 7, selector: 'role=button[name="WrongName"]' }, { tab: 7, selector: 'role=button[name="Ambiguous"]' }, { tab: 7, selector: 'button' },
+for (const input of [{ tab: 7, ref: 'e12' }, { tab: 7, selector: 'role=button[name="Missing"]', timeout: 0 }, { tab: 7, selector: 'role=button[name="WrongName"]', timeout: 0 }, { tab: 7, selector: 'role=button[name="Ambiguous"]' }, { tab: 7, selector: 'button' },
   { tab: 7, selector: '#orders >> button >> nth=0' }, { tab: 7, selector: 'internal:role=button[name="Save"i]' }]) {
   test(`unconfirmed target stops before action: ${JSON.stringify(input)}`, t => {
     const f = fixture(t, [{ operation: 'click', input }]);
@@ -91,6 +91,62 @@ for (const input of [{ tab: 7, ref: 'e12' }, { tab: 7, selector: 'role=button[na
     assert.equal('replayed' in r.report.steps[0], false);
   });
 }
+
+test('replays exact CSS attributes and class selectors across Browse action APIs', t => {
+  const f = fixture(t, [
+    { operation: 'click', input: { tab: 7, selector: "span[title='text']" } },
+    { operation: 'click', input: { tab: 7, selector: '.frame-menu-icon' } },
+    { operation: 'execute', input: { tab: 7, code: `
+      await page.click('css=#menu > span.frame-menu-icon.active');
+      await page.locator('input[placeholder="Search"]').fill('text');
+      await page.locator('img[alt="Orders"]').click();
+      await page.locator('label[for=orders]').click();
+      await browse.click({selector:'button[aria-labelledby="order-name"]'});
+      await page.locator('internal:attr=[title="Details"s]').click();
+    ` } },
+  ]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.equal(r.report.steps[2].replayed.isError, false);
+});
+
+for (const selector of ['.menu > button', 'button:not(.menu)', 'button:not([title="Menu"])',
+  'button[style=".menu"]', '.menu, button', '[aria-expanded="true"]', 'xpath=//custom.button',
+  '.Ambiguous', '.LateAmbiguous']) {
+  test(`replay refuses unconfirmed CSS target ${selector}`, t => {
+    const f = fixture(t, [{ operation: 'click', input: { tab: 7, selector } }]);
+    const r = invokeReplay(f.path, f.dir);
+    assert.equal(r.status, 2, r.report.stop_reason);
+    assert.equal(r.calls.some(c => c.name === 'click'), false);
+    if (selector.endsWith('Ambiguous')) assert.match(r.report.stop_reason, /matched 2/);
+  });
+}
+
+for (const executeOnly of [false, true]) {
+  test(`waits for late targets before dispatching actions once (execute-only: ${executeOnly})`, t => {
+    const f = fixture(t, [
+      { operation: 'click', input: { tab: 7, selector: '#LateMenu' } },
+      { operation: 'execute', input: { tab: 7, code: `
+        await page.locator('#LateRow').click();
+        await page.click('#LateDetails');
+        await browse.click({ selector: '#LateApply' });
+        return selected;
+      ` } },
+    ]);
+    const r = invokeReplay(f.path, f.dir, executeOnly ? { EXECUTE_ONLY: '1' } : {});
+    assert.equal(r.status, 0, r.report.stop_reason);
+    const selected = JSON.parse(r.report.steps[1].replayed.content[0].text);
+    assert.deepEqual(selected, ['#LateMenu', '#LateRow', '#LateDetails >> nth=0', '#LateApply']);
+  });
+}
+
+test('stops at the target deadline and never dispatches a missing action', t => {
+  const f = fixture(t, [{ operation: 'click', input: { tab: 7, selector: '#Missing', timeout: 30 } }]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 2);
+  assert.match(r.report.stop_reason, /matched 0 after waiting up to 30 ms/);
+  assert.equal(r.calls.some(c => c.name === 'click'), false);
+});
 
 for (const code of [
   'const oldTab = 7; await browse.navigate({tab:oldTab,url:"https://example.com"}); return true;',
