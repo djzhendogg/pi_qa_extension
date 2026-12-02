@@ -6,7 +6,7 @@ import { test, type TestContext } from 'node:test';
 import { invokeReplay } from './helpers/replay.ts';
 
 const ok = (value: unknown = true) => ({ content: [{ type: 'text', text: JSON.stringify(value) }], isError: false });
-type Step = { operation?: string; input?: Record<string, unknown>; isError?: boolean; logical_tab?: string | null };
+type Step = { operation?: string; input?: Record<string, unknown>; isError?: boolean; logical_tab?: string | null; subtask_id?: string };
 function fixture(t: TestContext, steps: Step[]) {
   const dir = mkdtempSync(join(process.cwd(), '.qa-test-replay-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -14,13 +14,48 @@ function fixture(t: TestContext, steps: Step[]) {
   const events: unknown[] = [{ type: 'header', schema_version: 1, run_id: 'run' }];
   steps.forEach((s, i) => {
     const operation = s.operation ?? 'snapshot';
-    events.push({ type: 'call', run_id: 'run', subtask_id: 'S1', toolCallId: `call-${i}`, toolName: `mcp__browse__${operation}`, operation, input: s.input ?? { tab: 7 }, logical_tab: s.logical_tab === undefined ? 'T1' : s.logical_tab });
+    events.push({ type: 'call', run_id: 'run', subtask_id: s.subtask_id ?? 'S1', toolCallId: `call-${i}`, toolName: `mcp__browse__${operation}`, operation, input: s.input ?? { tab: 7 }, logical_tab: s.logical_tab === undefined ? 'T1' : s.logical_tab });
     events.push({ type: 'result', toolCallId: `call-${i}`, isError: s.isError ?? false, result: { ...ok(), isError: s.isError ?? false }, logical_tab: s.logical_tab === undefined ? 'T1' : s.logical_tab });
   });
   events.push({ type: 'end', report: { run_id: 'run', subtask_results: [{ subtask_id: 'S1', observation: 'Original observed page', status: 'passed' }] } });
   writeFileSync(path, events.map(e => JSON.stringify(e)).join('\n') + '\n');
   return { dir, path, events };
 }
+
+test('CLI saves a screenshot on the replay tab before the next subtask starts', t => {
+  const f = fixture(t, [{}, {}, { subtask_id: 'S2', logical_tab: 'T2', input: { tab: 8 } }]);
+  (f.events.at(-1) as any).report.subtask_results.push({ subtask_id: 'S2', status: 'failed' });
+  writeFileSync(f.path, f.events.map(e => JSON.stringify(e)).join('\n') + '\n');
+  const r = invokeReplay(f.path, f.dir, { CHECKPOINT_SCREENSHOTS: '1' });
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.deepEqual(r.calls.map(c => [c.name, c.args.tab]), [
+    ['tabs', undefined], ['snapshot', 100], ['snapshot', 100], ['screenshot', 100],
+    ['tabs', undefined], ['snapshot', 101], ['screenshot', 101],
+  ]);
+  assert.deepEqual(r.report.checkpoint_screenshots.map((s: { subtask_id: string; status: string }) => [s.subtask_id, s.status]), [
+    ['S1', 'saved'], ['S2', 'saved'],
+  ]);
+  for (const screenshot of r.report.checkpoint_screenshots) {
+    assert.equal(readFileSync(screenshot.path).subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  }
+  assert.equal(r.report.steps.length, 3);
+});
+
+test('CLI captures through execute when Browse exposes no standalone screenshot tool', t => {
+  const f = fixture(t, [{}]);
+  const r = invokeReplay(f.path, f.dir, { EXECUTE_ONLY: '1' });
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.equal(r.report.checkpoint_screenshots[0].status, 'saved');
+  assert.equal(readFileSync(r.report.checkpoint_screenshots[0].path).subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+});
+
+test('a returned screenshot error is reported without changing replay status', t => {
+  const f = fixture(t, [{}]);
+  const r = invokeReplay(f.path, f.dir, { CHECKPOINT_SCREENSHOTS: 'error' });
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.equal(r.report.checkpoint_screenshots[0].status, 'failed');
+  assert.equal(r.report.checkpoint_screenshots[0].path, undefined);
+});
 
 test('public CLI continues after returned errors once, compares only status and maps fresh tabs', t => {
   const f = fixture(t, [{}, { input: { tab: 7, error: true }, isError: true },

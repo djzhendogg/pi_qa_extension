@@ -1,5 +1,6 @@
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
 import { outputTab } from './qa-diagnostics.ts';
 import { BrowseTransport } from './browse-transport.ts';
 import type { BrowseResult, RecordedCall, RecordedResult, Trajectory, Tab } from './qa-trajectory.ts';
@@ -48,13 +49,53 @@ export interface ReplayReport {
   steps: Array<Record<string, any>>; divergences: Array<{ toolCallId: string; subtask_id: string | null }>;
   first_divergence: { toolCallId: string; subtask_id: string | null } | null;
   last_responded_toolCallId: string | null; stop_reason: string | null;
-}
-export function emptyReplayReport(): ReplayReport {
-  return { schema_version: 1, run_id: null, exit_code: 2, verified_verdict: null, original_subtasks: [], steps: [],
-    divergences: [], first_divergence: null, last_responded_toolCallId: null, stop_reason: null };
+  checkpoint_screenshots: CheckpointScreenshot[];
 }
 
-export async function replay(trajectory: Trajectory, transport: BrowseTransport, report: ReplayReport): Promise<void> {
+type CheckpointScreenshot = { subtask_id: string } & (
+  { status: 'saved'; path: string } |
+  { status: 'skipped' | 'failed'; reason: string }
+);
+
+export function emptyReplayReport(): ReplayReport {
+  return { schema_version: 1, run_id: null, exit_code: 2, verified_verdict: null, original_subtasks: [], steps: [],
+    divergences: [], first_divergence: null, last_responded_toolCallId: null, stop_reason: null, checkpoint_screenshots: [] };
+}
+
+function checkpointBoundaries(trajectory: Trajectory): Map<number, string[]> {
+  const lastCall = new Map<string, number>();
+  for (const [index, call] of trajectory.calls.entries()) {
+    if (call.subtask_id !== null) lastCall.set(call.subtask_id, index + 1);
+  }
+  const boundaries = new Map<number, string[]>();
+  const results = trajectory.report.subtask_results;
+  if (!Array.isArray(results)) return boundaries;
+  let boundary = 0;
+  for (const result of results) {
+    if (!object(result) || typeof result.subtask_id !== 'string') continue;
+    // A subtask with no Browse calls ends at the previous browser boundary.
+    boundary = Math.max(boundary, lastCall.get(result.subtask_id) ?? boundary);
+    const ids = boundaries.get(boundary) ?? [];
+    ids.push(result.subtask_id);
+    boundaries.set(boundary, ids);
+  }
+  return boundaries;
+}
+
+function pngBytes(result: BrowseResult): Buffer {
+  const image = result.content.find(block => block.type === 'image' && block.mimeType === 'image/png');
+  const data = image?.data;
+  if (typeof data !== 'string' || data.length > 45_000_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
+    throw new Error('Browse did not return a usable PNG image');
+  }
+  const bytes = Buffer.from(data, 'base64');
+  if (bytes.length > 32 * 1024 * 1024 || bytes.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') {
+    throw new Error('Browse did not return a usable PNG image');
+  }
+  return bytes;
+}
+
+export async function replay(trajectory: Trajectory, transport: BrowseTransport, report: ReplayReport, reportDir: string): Promise<void> {
   report.run_id = trajectory.run_id;
   report.original_subtasks = trajectory.report.subtask_results ?? [];
   const tabs = new Map<string, Tab>();
@@ -74,7 +115,40 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
     }
     throw new Error(`Browse tool unavailable: ${operation}`);
   };
-  for (const call of trajectory.calls) {
+  const boundaries = checkpointBoundaries(trajectory);
+  let workingTab: Tab | undefined;
+  let screenshotDir: string | undefined;
+  const captureCheckpoints = async (afterCalls: number) => {
+    for (const subtask_id of boundaries.get(afterCalls) ?? []) {
+      const entries = report.checkpoint_screenshots;
+      if (workingTab === undefined || (!tools.has('screenshot') && !tools.has('execute'))) {
+        const reason = workingTab === undefined ? 'No working replay tab is known' : 'Browse screenshot tool is unavailable';
+        entries.push({ subtask_id, status: 'skipped', reason });
+        continue;
+      }
+      let result: BrowseResult;
+      try {
+        result = tools.has('screenshot')
+          ? await transport.call('screenshot', { tab: workingTab, format: 'png' })
+          : await transport.call('execute', { tab: workingTab, code: 'return await page.screenshot({ type: "png" });' });
+      } catch (error) {
+        entries.push({ subtask_id, status: 'failed', reason: String(error) });
+        throw error;
+      }
+      try {
+        if (result.isError) throw new Error('Browse returned a screenshot error');
+        const bytes = pngBytes(result);
+        screenshotDir ??= mkdtempSync(join(reportDir, 'qa-replay-screenshots-'));
+        const path = join(screenshotDir, `checkpoint-${String(entries.length + 1).padStart(3, '0')}.png`);
+        writeFileSync(path, bytes, { flag: 'wx' });
+        entries.push({ subtask_id, status: 'saved', path });
+      } catch (error) {
+        entries.push({ subtask_id, status: 'failed', reason: error instanceof Error ? error.message : String(error) });
+      }
+    }
+  };
+  await captureCheckpoints(0);
+  for (const [index, call] of trajectory.calls.entries()) {
     const step: Record<string, any> = { toolCallId: call.toolCallId, subtask_id: call.subtask_id,
       toolName: call.toolName, input: call.input, logical_tab: call.logical_tab ?? call.outcome.logical_tab,
       recorded: call.outcome.result, execution: 'not_executed' };
@@ -149,6 +223,14 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
       if (tab !== undefined) tabs.set(outputAlias, tab);
       else if (!result.isError) throw new Error(`Browse did not return the tab for ${outputAlias}`);
     }
+    if (!result.isError && call.operation === 'tabs' && input.action === 'close') {
+      if (workingTab === input.tab || (Array.isArray(input.tabs) && input.tabs.includes(workingTab)) || input.group !== undefined) {
+        workingTab = undefined;
+      }
+    } else if (!result.isError && call.operation !== 'status' && (call.operation !== 'tabs' || input.action === 'new')) {
+      workingTab = outputTab({ ...result, toolName: call.toolName, input }) ?? workingTab;
+    }
+    if (boundaries.has(index + 1)) await captureCheckpoints(index + 1);
   }
   report.exit_code = report.divergences.length ? 1 : 0;
 }

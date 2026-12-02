@@ -1,5 +1,5 @@
 import { writeFileSync, existsSync, statSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { BrowseTransport } from './browse-transport.ts';
 import { emptyReplayReport, readTrajectory, replay } from './qa-replay.ts';
 
@@ -36,7 +36,7 @@ export async function main(argv = process.argv.slice(2)): Promise<number> {
     }
     const trajectory = readTrajectory(source); // Validate completely before opening Browse.
     transport = new BrowseTransport(command, args.length ? args : ['mcp'], timeout);
-    await replay(trajectory, transport, report);
+    await replay(trajectory, transport, report, dirname(destination));
   } catch (error) {
     report.exit_code = 2;
     report.stop_reason = error instanceof Error ? error.message : String(error);
