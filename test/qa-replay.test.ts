@@ -26,7 +26,7 @@ test('CLI saves a screenshot on the replay tab before the next subtask starts', 
   const f = fixture(t, [{}, {}, { subtask_id: 'S2', logical_tab: 'T2', input: { tab: 8 } }]);
   (f.events.at(-1) as any).report.subtask_results.push({ subtask_id: 'S2', status: 'failed' });
   writeFileSync(f.path, f.events.map(e => JSON.stringify(e)).join('\n') + '\n');
-  const r = invokeReplay(f.path, f.dir, { CHECKPOINT_SCREENSHOTS: '1' });
+  const r = invokeReplay(f.path, f.dir, { CHECKPOINT_SCREENSHOTS: '1', NO_EXECUTE: '1' });
   assert.equal(r.status, 0, r.report.stop_reason);
   assert.deepEqual(r.calls.map(c => [c.name, c.args.tab]), [
     ['tabs', undefined], ['snapshot', 100], ['snapshot', 100], ['screenshot', 100],
@@ -51,11 +51,27 @@ test('CLI captures through execute when Browse exposes no standalone screenshot 
 
 test('a returned screenshot error is reported without changing replay status', t => {
   const f = fixture(t, [{}]);
-  const r = invokeReplay(f.path, f.dir, { CHECKPOINT_SCREENSHOTS: 'error' });
+  const r = invokeReplay(f.path, f.dir, { CHECKPOINT_SCREENSHOTS: 'error', NO_EXECUTE: '1' });
   assert.equal(r.status, 0, r.report.stop_reason);
   assert.equal(r.report.checkpoint_screenshots[0].status, 'failed');
   assert.equal(r.report.checkpoint_screenshots[0].path, undefined);
 });
+
+for (const [mode, reason] of [['loading', undefined], ['navigate', 'navigation'], ['timeout', 'stability_timeout']] as const) {
+  test(`replay checkpoint selects the right frame when the page is ${mode}`, t => {
+    const f = fixture(t, [{}, { subtask_id: 'S2' }]);
+    const r = invokeReplay(f.path, f.dir, { CHECKPOINT_PAGE_CHANGE: mode });
+    assert.equal(r.status, 0, r.report.stop_reason);
+    const screenshot = r.report.checkpoint_screenshots[0];
+    assert.equal(screenshot.frame, reason ? 'initial' : 'stable');
+    assert.equal(screenshot.fallback_reason, reason);
+    const expected = reason
+      ? 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII='
+      : 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR4nGNg+M/wHwAEAQH/bWuvTQAAAABJRU5ErkJggg==';
+    assert.equal(readFileSync(screenshot.path).toString('base64'), expected);
+    assert.equal(r.calls.at(-1)?.name, 'snapshot', 'next subtask starts after the checkpoint capture');
+  });
+}
 
 test('public CLI continues after returned errors once, compares only status and maps fresh tabs', t => {
   const f = fixture(t, [{}, { input: { tab: 7, error: true }, isError: true },
