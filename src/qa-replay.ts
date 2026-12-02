@@ -5,6 +5,7 @@ import { outputTab } from './qa-diagnostics.ts';
 import { BrowseTransport } from './browse-transport.ts';
 import type { BrowseResult, RecordedCall, RecordedResult, Trajectory, Tab } from './qa-trajectory.ts';
 import { guardedExecute, identifiableSelector, actionSelectors, unsupportedScript, targetCheckScript, targetFailure } from './qa-replay-targets.ts';
+import { captureReplayScreenshot, type FrameSelection } from './qa-replay-screenshot.ts';
 
 function object(value: unknown): value is Record<string, any> { return !!value && typeof value === 'object' && !Array.isArray(value); }
 export function readTrajectory(path: string): Trajectory {
@@ -53,7 +54,7 @@ export interface ReplayReport {
 }
 
 type CheckpointScreenshot = { subtask_id: string } & (
-  { status: 'saved'; path: string } |
+  ({ status: 'saved'; path: string } & FrameSelection) |
   { status: 'skipped' | 'failed'; reason: string }
 );
 
@@ -80,19 +81,6 @@ function checkpointBoundaries(trajectory: Trajectory): Map<number, string[]> {
     boundaries.set(boundary, ids);
   }
   return boundaries;
-}
-
-function pngBytes(result: BrowseResult): Buffer {
-  const image = result.content.find(block => block.type === 'image' && block.mimeType === 'image/png');
-  const data = image?.data;
-  if (typeof data !== 'string' || data.length > 45_000_000 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) {
-    throw new Error('Browse did not return a usable PNG image');
-  }
-  const bytes = Buffer.from(data, 'base64');
-  if (bytes.length > 32 * 1024 * 1024 || bytes.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') {
-    throw new Error('Browse did not return a usable PNG image');
-  }
-  return bytes;
 }
 
 export async function replay(trajectory: Trajectory, transport: BrowseTransport, report: ReplayReport, reportDir: string): Promise<void> {
@@ -126,22 +114,22 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
         entries.push({ subtask_id, status: 'skipped', reason });
         continue;
       }
-      let result: BrowseResult;
+      let capture;
       try {
-        result = tools.has('screenshot')
-          ? await transport.call('screenshot', { tab: workingTab, format: 'png' })
-          : await transport.call('execute', { tab: workingTab, code: 'return await page.screenshot({ type: "png" });' });
+        capture = await captureReplayScreenshot(transport, workingTab, tools.has('execute'));
       } catch (error) {
         entries.push({ subtask_id, status: 'failed', reason: String(error) });
         throw error;
       }
+      if ('reason' in capture) {
+        entries.push({ subtask_id, status: 'failed', reason: capture.reason });
+        continue;
+      }
       try {
-        if (result.isError) throw new Error('Browse returned a screenshot error');
-        const bytes = pngBytes(result);
         screenshotDir ??= mkdtempSync(join(reportDir, 'qa-replay-screenshots-'));
         const path = join(screenshotDir, `checkpoint-${String(entries.length + 1).padStart(3, '0')}.png`);
-        writeFileSync(path, bytes, { flag: 'wx' });
-        entries.push({ subtask_id, status: 'saved', path });
+        writeFileSync(path, capture.bytes, { flag: 'wx' });
+        entries.push({ subtask_id, status: 'saved', path, ...capture.selection });
       } catch (error) {
         entries.push({ subtask_id, status: 'failed', reason: error instanceof Error ? error.message : String(error) });
       }

@@ -6,6 +6,9 @@ let nextTab = 100;
 let created = Number(process.env.CREATED_ID || 7000);
 const selected = [];
 const image = { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII=' };
+const readyImage = { ...image, data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR4nGNg+M/wHwAEAQH/bWuvTQAAAABJRU5ErkJggg==' };
+const pageChange = process.env.CHECKPOINT_PAGE_CHANGE;
+let captures = 0;
 const counts = new Map();
 class Locator {
   constructor(selector) { this._selector = selector; }
@@ -40,9 +43,18 @@ class Page {
   async click(selector) { return this.locator(selector).first().click(); }
   getByRole(role, options = {}) { return locator(`internal:role=${role}[name=${JSON.stringify(options.name)}s]`); }
   getByTestId(id) { return locator(`internal:testid=[data-testid=${JSON.stringify(id)}s]`); }
-  async evaluate() { return created; }
+  async evaluate(fn) {
+    if (typeof fn !== 'function' || !String(fn).includes('document.readyState')) return created;
+    const advanced = pageChange === 'navigate' && captures > 0;
+    const loading = (pageChange === 'loading' && captures === 0) || pageChange === 'timeout';
+    return vm.runInNewContext(`(${fn})()`, {
+      location: { href: advanced ? 'https://example.com/next' : 'https://example.com/checkpoint' },
+      performance: { timeOrigin: advanced ? 2 : 1 },
+      document: { readyState: loading ? 'loading' : 'complete' },
+    });
+  }
   async goto(url) { selected.push(url); }
-  async screenshot() { return image; }
+  async screenshot() { return captures++ && pageChange ? readyImage : image; }
 }
 const page = new Page();
 const prototypes = [Page.prototype, Locator.prototype].map(prototype => [prototype, Object.getOwnPropertyDescriptors(prototype)]);
@@ -83,7 +95,11 @@ for await (const line of createInterface({ input: process.stdin })) {
         if (name === 'click') click(args.selector);
         value = { tab: args.tab, selected: args.selector, waited: name === 'wait_for' };
       }
-      result = { content: value === image ? [image] : [{ type: 'text', text: JSON.stringify(value) ?? 'undefined' }], isError: false };
+      const attachment = value?.image ?? value;
+      const images = attachment?.type === 'image' ? [attachment] : [];
+      const body = JSON.stringify(value, (_key, item) => item === attachment && images.length ? { type: 'image' } : item) ?? 'undefined';
+      const text = value?.checkpoint ? `tab: ${args.tab}\n\n${body}\n\nPage: fixture` : body;
+      result = { content: [{ type: 'text', text }, ...images], isError: false };
     } catch (error) { result = { content: [{ type: 'text', text: error.message }], isError: true }; }
     finally {
       if (name === 'execute') {
