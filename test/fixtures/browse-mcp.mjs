@@ -70,7 +70,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   }
   if (req.method === 'tools/call') {
     const { name, arguments: args } = req.params;
-    appendFileSync(process.env.BROWSE_CALLS, JSON.stringify({ name, args }) + '\n');
+    appendFileSync(process.env.BROWSE_CALLS, JSON.stringify({ name, args, receivedAt: performance.now() }) + '\n');
     if (args.disconnect) process.exit(0);
     let value;
     try {

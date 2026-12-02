@@ -22,7 +22,7 @@ function fixture(t: TestContext, steps: Step[]) {
   return { dir, path, events };
 }
 
-test('CLI captures baseline after opening the working page and before the next action', t => {
+test('CLI gives the working page time to load before capturing baseline', t => {
   const f = fixture(t, [
     { operation: 'tabs', input: { action: 'new' } },
     { operation: 'navigate', input: { tab: 7, url: 'https://example.com' } },
@@ -39,6 +39,7 @@ test('CLI captures baseline after opening the working page and before the next a
     ['tabs', undefined], ['navigate', 100], ['screenshot', 100], ['snapshot', 100], ['screenshot', 100],
     ['tabs', undefined], ['snapshot', 101], ['screenshot', 101],
   ]);
+  assert.ok(r.calls[2].receivedAt - r.calls[1].receivedAt >= 1_950, 'baseline capture must wait for startup');
   assert.equal(r.report.baseline_screenshot.status, 'saved');
   assert.equal(r.report.baseline_screenshot.source, 'working_tab');
   assert.equal(basename(r.report.baseline_screenshot.path), 'baseline.png');

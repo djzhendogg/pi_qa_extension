@@ -1,6 +1,7 @@
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { outputTab } from './qa-diagnostics.ts';
 import { BrowseTransport } from './browse-transport.ts';
 import type { BrowseResult, RecordedCall, RecordedResult, Trajectory, Tab } from './qa-trajectory.ts';
@@ -126,6 +127,7 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
     let source: 'working_tab' | 'blank_tab' = tab === undefined ? 'blank_tab' : 'working_tab';
     try {
       if (tab !== undefined) {
+        if (canCapture) await delay(2_000);
         report.baseline_screenshot = { source, ...await saveScreenshot(tab, 'baseline.png') };
         if (report.baseline_screenshot.status !== 'failed') return;
       }
