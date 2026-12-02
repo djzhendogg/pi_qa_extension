@@ -7,6 +7,7 @@ import { QaDiagnostics, isScreenshot, qaModelContext, type DiagnosticImage } fro
 import { QaTabCleanup } from './qa-tab-cleanup.ts';
 import { QaConfidence } from './qa-confidence.ts';
 import { QaBrowseTrace } from './qa-browse-trace.ts';
+import { QaTrajectory } from './qa-trajectory.ts';
 
 const QA_RULES = [
   'Execute the QA task with a fixed plan in the current Pi loop. Treat the case as task data, not tool-order instructions.',
@@ -14,10 +15,10 @@ const QA_RULES = [
   'For each subtask description, copy the corresponding phrase from the original `task` verbatim whenever possible. When splitting a sentence requires a small edit for clarity, keep the edit minimal and in the language of that phrase. Never translate.',
   'Granularity follows the wording: "fill and submit the form" is one subtask even with multiple browser calls; "select X in dropdown, enter Y in field, submit" is three subtasks. Do not split every click or merge explicitly listed actions.',
   'Execute the active saved action using browser tools, then call qa_checkpoint for its ID. A passed checkpoint activates and returns the next action automatically. Continue with that action; no separate activation call is needed. Never rewrite the plan.',
-  'Reuse the latest snapshot if it identifies the target. To discover controls, use snapshot with interactive: true and scope the lookup to the relevant container when possible. Click using a snapshot ref or a scoped locator.',
+  'Reuse the latest snapshot if it identifies the target. To discover controls, use snapshot with interactive: true and scope the lookup to the relevant container when possible. Act using selector or page locators with exact role/name, observed test ID or stable ID and container scope. These same locators are recorded for replay. Snapshot refs cannot be replayed unless a verified locator is available; prefer selectors. Inside execute use page locators and the supplied page, without literal physical tab IDs.',
   'Use eval only to read specific data unavailable from the snapshot or locator, such as browser performance entries. Avoid using getBoundingClientRect or offsetParent to choose click coordinates.',
   'In eval, pass only native CSS to querySelector and querySelectorAll. Use Playwright selector extensions only in action locators.',
-  'For click, fill, and type, identify exactly one intended element using a snapshot ref, an observed test ID, or a locator scoped to the relevant container. For dropdown options, scope to the open menu. If multiple elements match, narrow by container, label, or text. Use nth only when the scenario identifies the target by position.',
+  'For click, fill, and type, identify exactly one intended element using an observed test ID or an exact locator scoped to the relevant container. Use the same selector for execution and recording. For dropdown options, scope to the open menu. If multiple elements match, narrow by container, label, or exact text. Use nth only when the scenario identifies the target by position.',
   'Screenshots for QA diagnostics are captured automatically. Do not call screenshot directly or through another tool.',
   'Work in tabs you opened for this case or that the user supplied. Use the tab ID returned by your opening or navigation call.',
   'Open or observe the initial page in a standalone Browse tool call. Wait for its result before issuing more Browse calls so diagnostics can capture the starting state.',
@@ -50,6 +51,7 @@ export default function qaExtension(pi: ExtensionAPI): void {
   let diagnostics: QaDiagnostics | undefined;
   let confidence: QaConfidence | undefined;
   let browseTrace: QaBrowseTrace | undefined;
+  let trajectory: QaTrajectory | undefined;
   let previousScreenshot: Promise<DiagnosticImage | undefined> | undefined;
   let cleanup: QaTabCleanup | undefined;
   let qaToolContext: { id: string; ctx: ExtensionToolContext } | undefined;
@@ -70,6 +72,9 @@ export default function qaExtension(pi: ExtensionAPI): void {
     run = new QaRun(testCase, resolve(ctx.cwd, typeof output === 'string' ? output : 'qa-results'));
     const diagnosticOutput = pi.getFlag('qa-diagnostics-dir');
     diagnostics = new QaDiagnostics(resolve(ctx.cwd, typeof diagnosticOutput === 'string' ? diagnosticOutput : 'qa-diagnostics'), run.id);
+    trajectory = undefined;
+    try { trajectory = new QaTrajectory(resolve(ctx.cwd, typeof diagnosticOutput === 'string' ? diagnosticOutput : 'qa-diagnostics'), run.id); }
+    catch (error) { ctx.ui.notify(`QA trajectory unavailable: ${message(error)}`, 'warning'); }
     const diagnosticLog = diagnostics;
     const log = (event: string, reason: string) => diagnosticLog.log(event, reason);
     cleanup = new QaTabCleanup(log);
@@ -117,10 +122,12 @@ export default function qaExtension(pi: ExtensionAPI): void {
     }
     await closeTerminalTab();
     await Promise.all([diagnostics?.flushWrites(), confidence?.flush()]);
+    trajectory?.end(run?.report());
     run = undefined;
     diagnostics = undefined;
     confidence = undefined;
     browseTrace = undefined;
+    trajectory = undefined;
     previousScreenshot = undefined;
     cleanup = undefined;
     qaToolContext = undefined;
@@ -235,6 +242,7 @@ export default function qaExtension(pi: ExtensionAPI): void {
     if (run) {
       run.telemetry.tool_executions++;
       browseTrace?.begin(event, pi.getAllTools());
+      trajectory?.begin(event, run.report().active_subtask_id, pi.getAllTools());
     }
   });
 
@@ -245,6 +253,7 @@ export default function qaExtension(pi: ExtensionAPI): void {
   pi.on('tool_result', async event => {
     if (!run || !diagnostics) return;
     const tools = pi.getAllTools();
+    trajectory?.observe(event);
     if (!isScreenshot(event.toolName) && !diagnostics.isBaselineTabCall(event) && !diagnostics.observedBaselineTab(event)) {
       cleanup?.observe(event, tools);
     }
@@ -349,6 +358,7 @@ export default function qaExtension(pi: ExtensionAPI): void {
     await closeTerminalTab();
     persist(ctx); // Include cleanup, blocked siblings and tool errors after finish.
     await Promise.all([diagnostics?.flushWrites(), confidence?.flush()]);
+    trajectory?.end(run.report());
   });
 
   pi.on('session_shutdown', async (_event, ctx) => {
@@ -358,5 +368,6 @@ export default function qaExtension(pi: ExtensionAPI): void {
     await closeTerminalTab();
     persist(ctx);
     await Promise.all([diagnostics?.flushWrites(), confidence?.flush()]);
+    trajectory?.end(run.report());
   });
 }

@@ -1,0 +1,231 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { test, type TestContext } from 'node:test';
+import { invokeReplay } from './helpers/replay.ts';
+
+const ok = (value: unknown = true) => ({ content: [{ type: 'text', text: JSON.stringify(value) }], isError: false });
+type Step = { operation?: string; input?: Record<string, unknown>; isError?: boolean; logical_tab?: string | null };
+function fixture(t: TestContext, steps: Step[]) {
+  const dir = mkdtempSync(join(process.cwd(), '.qa-test-replay-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'trajectory.jsonl');
+  const events: unknown[] = [{ type: 'header', schema_version: 1, run_id: 'run' }];
+  steps.forEach((s, i) => {
+    const operation = s.operation ?? 'snapshot';
+    events.push({ type: 'call', run_id: 'run', subtask_id: 'S1', toolCallId: `call-${i}`, toolName: `mcp__browse__${operation}`, operation, input: s.input ?? { tab: 7 }, logical_tab: s.logical_tab === undefined ? 'T1' : s.logical_tab });
+    events.push({ type: 'result', toolCallId: `call-${i}`, isError: s.isError ?? false, result: { ...ok(), isError: s.isError ?? false }, logical_tab: s.logical_tab === undefined ? 'T1' : s.logical_tab });
+  });
+  events.push({ type: 'end', report: { run_id: 'run', subtask_results: [{ subtask_id: 'S1', observation: 'Original observed page', status: 'passed' }] } });
+  writeFileSync(path, events.map(e => JSON.stringify(e)).join('\n') + '\n');
+  return { dir, path, events };
+}
+
+test('public CLI continues after returned errors once, compares only status and maps fresh tabs', t => {
+  const f = fixture(t, [{}, { input: { tab: 7, error: true }, isError: true },
+    { operation: 'execute', input: { tab: 7, code: 'return false;' } }, {}]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 0);
+  assert.equal(r.report.steps.length, 4);
+  assert.equal(r.calls.filter(c => c.name === 'snapshot').length, 3);
+  assert.ok(r.calls.filter(c => c.args.tab !== undefined).every(c => c.args.tab === 100));
+  assert.equal(r.report.verified_verdict, null);
+  assert.equal(r.report.original_subtasks[0].observation, 'Original observed page');
+  assert.equal(r.report.steps[2].replayed.isError, false);
+});
+
+test('status mismatches in both directions continue to the final call', t => {
+  const f = fixture(t, [{ input: { tab: 7, error: true } }, { isError: true }, {}]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 1);
+  assert.deepEqual(r.report.divergences.map((d: { toolCallId: string }) => d.toolCallId), ['call-0', 'call-1']);
+  assert.equal(r.report.first_divergence.toolCallId, 'call-0');
+  assert.equal(r.report.steps[2].execution, 'responded');
+});
+
+for (const input of [{ tab: 7, ref: 'e12' }, { tab: 7, selector: 'role=button[name="Missing"]' }, { tab: 7, selector: 'role=button[name="WrongName"]' }, { tab: 7, selector: 'role=button[name="Ambiguous"]' }, { tab: 7, selector: 'button' },
+  { tab: 7, selector: '#orders >> button >> nth=0' }, { tab: 7, selector: 'internal:role=button[name="Save"i]' }]) {
+  test(`unconfirmed target stops before action: ${JSON.stringify(input)}`, t => {
+    const f = fixture(t, [{ operation: 'click', input }]);
+    const r = invokeReplay(f.path, f.dir);
+    assert.equal(r.status, 2);
+    assert.equal(r.calls.some(c => c.name === 'click'), false);
+    assert.equal(r.report.steps[0].execution, 'not_executed');
+    assert.ok(r.report.stop_reason);
+    assert.equal('replayed' in r.report.steps[0], false);
+  });
+}
+
+for (const code of [
+  'const oldTab = 7; await browse.navigate({tab:oldTab,url:"https://example.com"}); return true;',
+  'const oldTab = 7; await browse.tabs({action:"close",tab:oldTab}); return true;',
+  'await page.click(\'role=button[name="Ambiguous"]\'); return true;',
+]) {
+  test(`execute cannot bypass tab or ambiguity checks: ${code}`, t => {
+    const f = fixture(t, [{ operation: 'execute', input: { tab: 7, code } }]);
+    const r = invokeReplay(f.path, f.dir);
+    assert.equal(r.status, 2);
+    assert.equal(r.report.steps[0].execution, 'target_resolution_stopped');
+  });
+}
+
+test('returned error while opening a tab still permits recorded recovery', t => {
+  const f = fixture(t, [{ operation: 'navigate', input: { url: 'https://example.com', error: true }, logical_tab: null },
+    { operation: 'navigate', input: { tab: 7, url: 'https://example.com/recover' } }, {}]);
+  (f.events[2] as any).logical_tab = 'T1';
+  writeFileSync(f.path, f.events.map(e => JSON.stringify(e)).join('\n') + '\n');
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 1, r.report.stop_reason);
+  assert.equal(r.report.steps[2].execution, 'responded');
+});
+
+test('tab arrays, chosen ids and window references never reuse source physical handles', t => {
+  const f = fixture(t, [{ operation: 'tabs', input: { action: 'new', id: 'case-tab' }, logical_tab: null },
+    { input: { tab: 'case-tab' } },
+    { operation: 'tabs', input: { action: 'new', windowOf: 'case-tab' }, logical_tab: null },
+    { operation: 'tabs', input: { action: 'close', tabs: ['case-tab', 7] }, logical_tab: null }]);
+  (f.events[2] as any).logical_tab = 'T1';
+  (f.events[2] as any).result = ok({ tab: 7 });
+  (f.events[5] as any).tab_bindings = { windowOf: 'T1' };
+  (f.events[6] as any).logical_tab = 'T2';
+  (f.events[7] as any).tab_bindings = { 'tabs.0': 'T1', 'tabs.1': 'T1' };
+  writeFileSync(f.path, f.events.map(e => JSON.stringify(e)).join('\n') + '\n');
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 0, r.report.stop_reason);
+  const opened = r.calls.find(c => c.name === 'tabs' && c.args.id);
+  assert.notEqual(opened.args.id, 'case-tab');
+  assert.equal(r.calls.find(c => c.args.windowOf).args.windowOf, 100);
+  assert.deepEqual(r.calls.find(c => c.args.action === 'close').args.tabs, [100, 100]);
+});
+
+test('report path cannot overwrite its input trajectory', t => {
+  const f = fixture(t, [{}]);
+  const original = readFileSync(f.path, 'utf8');
+  const child = spawnSync(process.execPath, [resolve('bin/qa-replay.mjs'), f.path, '--report', f.path], { encoding: 'utf8', timeout: 10000 });
+  assert.equal(child.status, 2);
+  assert.equal(readFileSync(f.path, 'utf8'), original);
+});
+
+test('default Browse execute-only catalog can replay direct operations', t => {
+  const f = fixture(t, [{}, { operation: 'click', input: { tab: 7, selector: 'role=button[name="Save"]' } }]);
+  const r = invokeReplay(f.path, f.dir, { EXECUTE_ONLY: '1' });
+  assert.equal(r.status, 0);
+  assert.equal(r.report.steps[1].execution, 'responded');
+});
+
+test('computed JS values are recalculated in each invocation; literals remain literal', t => {
+  const f = fixture(t, [{ operation: 'execute', input: { tab: 7,
+    code: 'await page.getByRole("button", {name:"Create",exact:true}).click(); const id = await page.evaluate(() => 0); await page.goto("/orders/" + id); return selected.at(-1);' } },
+    { operation: 'navigate', input: { tab: 7, url: 'https://example.com/orders/4711' } }]);
+  for (const id of ['7211', '8922']) {
+    const r = invokeReplay(f.path, f.dir, { CREATED_ID: id });
+    assert.equal(r.status, 0);
+    assert.equal(r.report.steps[0].replayed.content[0].text, JSON.stringify('/orders/' + id));
+    assert.equal(r.calls.find(c => c.name === 'navigate').args.url, 'https://example.com/orders/4711');
+  }
+});
+
+test('execute runtime target checks stop an ambiguous computed locator before clicking', t => {
+  const f = fixture(t, [{ operation: 'execute', input: { tab: 7,
+    code: 'const label = "Ambiguous"; await page.getByRole("button", {name:label,exact:true}).click(); return selected;' } }]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 2);
+  assert.match(r.report.stop_reason, /exactly one/);
+  assert.equal(r.report.steps[0].execution, 'target_resolution_stopped');
+  assert.equal(r.report.last_responded_toolCallId, 'call-0');
+});
+
+test('unavailable tool stops before submission and does not invent a lost response', t => {
+  const f = fixture(t, [{ operation: 'execute', input: { code: 'return true;' }, logical_tab: null }]);
+  const r = invokeReplay(f.path, f.dir, { NO_EXECUTE: '1' });
+  assert.equal(r.status, 2);
+  assert.equal(r.report.steps[0].execution, 'not_executed');
+  assert.equal(r.report.last_responded_toolCallId, null);
+  assert.equal('replayed' in r.report.steps[0], false);
+});
+
+test('execute can use native browse calls and words ref and tab inside business text', t => {
+  const f = fixture(t, [{ operation: 'execute', input: { tab: 7,
+    code: 'await browse.click({selector:"role=button[name=\\"Save\\"]"}); return "ref tab: text";' } }]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 0);
+});
+
+test('waits complete before the next statement and returned wait timeouts allow recovery', t => {
+  const f = fixture(t, [{ operation: 'execute', input: { tab: 7,
+    code: 'let ready = false; const completion = new Promise(resolve => setTimeout(() => { ready = true; resolve(); }, 5)); await completion; if (!ready) throw new Error("not ready"); return ready;' } },
+    { operation: 'wait_for', input: { tab: 7, text: 'Ready', timeout: 1, error: true }, isError: true }, {}]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 0);
+  assert.equal(r.report.steps[2].execution, 'responded');
+});
+
+test('focused key presses and both drag endpoints retain the native Browse contract', t => {
+  const f = fixture(t, [{ operation: 'press', input: { tab: 7, key: 'Enter' } },
+    { operation: 'drag', input: { tab: 7, from: { selector: '#source' }, to: 'testid=destination' } },
+    { operation: 'execute', input: { tab: 7, code: 'await browse.press({key:"Escape"}); await browse.drag({from:"#source",to:"#destination"}); await browse.wait_for({selector:"#Missing",state:"visible",timeout:500}); return true;' } }]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.equal(r.calls.find(c => c.name === 'press').args.key, 'Enter');
+  assert.deepEqual(r.calls.find(c => c.name === 'drag').args.from, { selector: '#source' });
+});
+
+test('execute preserves native expression returns, directive prologues and local variable scope', t => {
+  const f = fixture(t, [{ operation: 'execute', input: { tab: 7, code: '40 + 2;' } },
+    { operation: 'execute', input: { tab: 7, code: '"use strict"; undeclaredQaValue = 2;' }, isError: true },
+    { operation: 'execute', input: { tab: 7, code: 'var __qaReplayGuard = 1; return 7;' } }]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.equal(r.report.steps[0].replayed.content[0].text, '42');
+  assert.equal(r.report.steps[2].replayed.content[0].text, '7');
+});
+
+test('selector and scope survive a new tab; execute returns and errors retain separate boundaries', t => {
+  const code = 'await page.getByRole("button", {name:"Save",exact:true}).click(); throw new Error("after action");';
+  const f = fixture(t, [{ operation: 'click', input: { tab: 7, selector: '#order-4711 >> role=button[name="Open"]' } },
+    { operation: 'execute', input: { tab: 7, code }, isError: true },
+    { operation: 'execute', input: { tab: 7, code: 'return 99;' } }]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 0);
+  assert.equal(r.calls.find(c => c.name === 'click').args.selector, '#order-4711 >> role=button[name="Open"]');
+  assert.match(r.report.steps[1].replayed.content[0].text, /after action/);
+  assert.equal(r.report.steps[2].replayed.content[0].text, '99');
+  assert.equal(r.report.steps[1].input.code, code);
+});
+
+test('old refs inside execute are rejected before the block is submitted', t => {
+  const f = fixture(t, [{ operation: 'execute', input: { tab: 7, code: 'await ref("e12").click(); return true;' } }]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 2);
+  assert.equal(r.calls.filter(c => c.name === 'execute').length, 0);
+  assert.match(r.report.stop_reason, /ref/i);
+});
+
+test('response loss after a divergence takes exit-code priority and has no invented isError', t => {
+  const f = fixture(t, [{ isError: true }, { input: { tab: 7, disconnect: true } }, {}]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 2);
+  assert.equal(r.report.divergences.length, 1);
+  assert.equal(r.report.last_responded_toolCallId, 'call-0');
+  assert.equal(r.report.steps[1].execution, 'response_not_received');
+  assert.equal('replayed' in r.report.steps[1], false);
+});
+
+for (const corruption of ['truncated', 'missing-result', 'duplicate', 'version']) {
+  test(`invalid journal is rejected before Browse starts: ${corruption}`, t => {
+    const f = fixture(t, [{}]);
+    if (corruption === 'truncated') writeFileSync(f.path, readFileSync(f.path, 'utf8') + '{');
+    else {
+      const events = f.events as any[];
+      if (corruption === 'missing-result') events.splice(2, 1);
+      if (corruption === 'duplicate') events.splice(2, 0, events[1]);
+      if (corruption === 'version') events[0].schema_version = 2;
+      writeFileSync(f.path, events.map(e => JSON.stringify(e)).join('\n') + '\n');
+    }
+    const r = invokeReplay(f.path, f.dir);
+    assert.equal(r.status, 2);
+    assert.equal(r.calls.length, 0);
+    assert.match(r.report.stop_reason, /trajectory|record|journal|version/i);
+  });
+}

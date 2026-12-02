@@ -28,7 +28,7 @@ const safeKeys = ['action', 'tab', 'url', 'targetUrl', 'selector', 'ref', 'role'
 const secretValue = /(["']?(?:password|passcode|token|access[_-]?token|refresh[_-]?token|client[_-]?secret|secret|authorization|api[_-]?key|cookie|set-cookie|session[_-]?(?:id|key)|otp)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\r\n,}&]+)/gi;
 const sensitiveTools = /^(?:network|secrets(?:_|$)|upload|settings|webmcp|screenshot_diff)/;
 
-function browseOperation(name: string, tools: readonly CatalogTool[]): string | undefined {
+export function browseOperation(name: string, tools: readonly CatalogTool[] = []): string | undefined {
   const namespace = /^(?:mcp__(?:browse|browser(?:[-_]control)?)__|(?:browse|browser)_)/i.exec(name)?.[0];
   if (namespace !== undefined || plainTools.has(name)) {
     return name.slice(namespace?.length ?? 0);

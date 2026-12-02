@@ -6,6 +6,7 @@ import { createAgentSession, defineTool, DefaultResourceLoader, ModelRuntime, Se
 import { createAssistantMessageEventStream, getCurrentSystemMessage, getCurrentSystemPrompt, getCurrentTools, InMemoryCredentialStore, type AssistantMessage, type Model, type ToolCall, type Context, type TranscriptContext, type Api, type SimpleStreamOptions } from '@earendil-works/pi-ai';
 import { Type } from 'typebox';
 import qaExtension from '../src/qa-extension.ts';
+import { invokeReplay } from './helpers/replay.ts';
 
 const model: Model<'openai-completions'> = {
   id: 'deterministic-qa-test', name: 'Local deterministic test', api: 'openai-completions',
@@ -27,6 +28,60 @@ const checkpoint = (id = 'S1', status = 'passed', [url_before, url_after]: [stri
 const success = () => [plan(), browser('work'), checkpoint(), finish()];
 const navigate = () => call('mcp__browse__navigate', 'navigate', { tab: 'chrome:7' });
 const screenshot = () => call('mcp__browse__screenshot', 'model-shot', { tab: 'chrome:7' });
+
+test('trajectory preserves full calls and errors, excludes diagnostics, and links final observations', async t => {
+  const code = 'await page.getByRole("button", {name:"Save",exact:true}).click(); return ' + JSON.stringify('secret '.repeat(400)) + ';';
+  const env = await setup(t, [{ calls: [plan(), navigate(), screenshot(),
+    call('mcp__browse__execute', 'full-js', { tab: 'chrome:7', code }),
+    browser('error'), browser('recover'), checkpoint(), finish(), browser('blocked'),
+  ] }], { browseEvidence: true, visual: 'ready' });
+  await env.run();
+  const report = env.reports()[0];
+  const path = join(env.dir, 'qa-diagnostics', report.run_id, 'trajectory', 'trajectory.jsonl');
+  assert.ok(existsSync(path), 'full trajectory must be written independently of confidence trace');
+  const events = readFileSync(path, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const starts = events.filter(e => e.type === 'call');
+  assert.deepEqual(starts.map(e => e.toolCallId), ['navigate', 'full-js', 'error', 'recover']);
+  assert.equal(starts[1].input.code, code);
+  assert.ok(starts.every(e => e.run_id === report.run_id && e.subtask_id === 'S1'));
+  assert.equal(starts[0].logical_tab, starts[1].logical_tab);
+  const results = events.filter(e => e.type === 'result');
+  assert.deepEqual(results.map(e => e.isError), [false, false, true, false]);
+  assert.match(JSON.stringify(results[2].result), /Browser disconnected/);
+  assert.ok(events.findIndex(e => e.type === 'call' && e.toolCallId === 'error') < events.findIndex(e => e.type === 'result' && e.toolCallId === 'error'));
+  assert.deepEqual(events.at(-1).report.subtask_results, report.subtask_results);
+  assert.equal(events.at(-1).type, 'end');
+  assert.ok(!JSON.stringify(confidenceInput(env.confidenceContexts[0])[0].browse_trace).includes(code));
+});
+
+test('recording attaches a logical binding to each explicit tab argument', async t => {
+  const env = await setup(t, [{ calls: [plan(), navigate(),
+    call('mcp__browse__snapshot', 'numeric', { tab: '7' }),
+    call('mcp__browse__snapshot', 'named', { tab: 'case-tab' }),
+    checkpoint(), finish(),
+  ] }], { browseEvidence: true, visual: 'ready' });
+  await env.run();
+  const report = env.reports()[0];
+  const events = readFileSync(join(env.dir, 'qa-diagnostics', report.run_id, 'trajectory', 'trajectory.jsonl'), 'utf8').trim().split('\n').map(l => JSON.parse(l));
+  assert.ok(events.filter(e => e.type === 'call' && e.input.tab).every(e => e.tab_bindings.tab === e.logical_tab));
+});
+
+test('real Pi session recording replays through public CLI without a model', async t => {
+  const code = 'await page.getByRole("button", {name:"Save",exact:true}).click(); return false;';
+  const env = await setup(t, [{ calls: [plan(), navigate(),
+    call('mcp__browse__execute', 'js', { tab: 'chrome:7', code }), checkpoint(), finish(),
+  ] }], { browseEvidence: true, visual: 'ready' });
+  await env.run();
+  const original = env.reports()[0];
+  const path = join(env.dir, 'qa-diagnostics', original.run_id, 'trajectory', 'trajectory.jsonl');
+  const r = invokeReplay(path, env.dir);
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.deepEqual(r.report.steps.map((s: { toolCallId: string; subtask_id: string }) => [s.toolCallId, s.subtask_id]), [['navigate','S1'],['js','S1']]);
+  assert.equal(r.report.steps[1].input.code, code);
+  assert.equal(r.report.steps[1].replayed.content[0].text, 'false');
+  assert.deepEqual(r.report.original_subtasks, original.subtask_results);
+  assert.equal(r.report.verified_verdict, null);
+});
 
 type Reply = { calls?: ToolCall[]; stopReason?: Exclude<AssistantMessage['stopReason'], 'pending'>; errorMessage?: string; waitForAbort?: boolean; usageInput?: number };
 type ConfidenceReply = string | { text: string; stopReason: 'error' | 'length' };
