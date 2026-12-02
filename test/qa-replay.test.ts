@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
 import { invokeReplay } from './helpers/replay.ts';
@@ -22,23 +22,46 @@ function fixture(t: TestContext, steps: Step[]) {
   return { dir, path, events };
 }
 
-test('CLI saves a screenshot on the replay tab before the next subtask starts', t => {
-  const f = fixture(t, [{}, {}, { subtask_id: 'S2', logical_tab: 'T2', input: { tab: 8 } }]);
+test('CLI captures baseline after opening the working page and before the next action', t => {
+  const f = fixture(t, [
+    { operation: 'tabs', input: { action: 'new' } },
+    { operation: 'navigate', input: { tab: 7, url: 'https://example.com' } },
+    {},
+    { subtask_id: 'S2', logical_tab: 'T2', input: { tab: 8 } },
+  ]);
+  (f.events[1] as any).logical_tab = null;
+  (f.events[2] as any).result = ok({ tab: 7 });
   (f.events.at(-1) as any).report.subtask_results.push({ subtask_id: 'S2', status: 'failed' });
   writeFileSync(f.path, f.events.map(e => JSON.stringify(e)).join('\n') + '\n');
   const r = invokeReplay(f.path, f.dir, { CHECKPOINT_SCREENSHOTS: '1', NO_EXECUTE: '1' });
   assert.equal(r.status, 0, r.report.stop_reason);
   assert.deepEqual(r.calls.map(c => [c.name, c.args.tab]), [
-    ['tabs', undefined], ['snapshot', 100], ['snapshot', 100], ['screenshot', 100],
+    ['tabs', undefined], ['navigate', 100], ['screenshot', 100], ['snapshot', 100], ['screenshot', 100],
     ['tabs', undefined], ['snapshot', 101], ['screenshot', 101],
   ]);
+  assert.equal(r.report.baseline_screenshot.status, 'saved');
+  assert.equal(r.report.baseline_screenshot.source, 'working_tab');
+  assert.equal(basename(r.report.baseline_screenshot.path), 'baseline.png');
+  assert.equal(readFileSync(r.report.baseline_screenshot.path).subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
   assert.deepEqual(r.report.checkpoint_screenshots.map((s: { subtask_id: string; status: string }) => [s.subtask_id, s.status]), [
     ['S1', 'saved'], ['S2', 'saved'],
   ]);
   for (const screenshot of r.report.checkpoint_screenshots) {
     assert.equal(readFileSync(screenshot.path).subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
   }
-  assert.equal(r.report.steps.length, 3);
+  assert.equal(r.report.steps.length, 4);
+});
+
+test('CLI captures and closes a temporary blank baseline when the first checkpoint has no working page', t => {
+  const f = fixture(t, []);
+  const r = invokeReplay(f.path, f.dir, { CHECKPOINT_SCREENSHOTS: '1', NO_EXECUTE: '1' });
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.equal(r.report.baseline_screenshot.status, 'saved');
+  assert.equal(r.report.baseline_screenshot.source, 'blank_tab');
+  assert.deepEqual(r.calls.map(c => [c.name, c.args.action, c.args.tab]), [
+    ['tabs', 'new', undefined], ['screenshot', undefined, 100], ['tabs', 'close', 100],
+  ]);
+  assert.equal(r.report.checkpoint_screenshots[0].status, 'skipped');
 });
 
 test('CLI captures through execute when Browse exposes no standalone screenshot tool', t => {
@@ -59,7 +82,7 @@ test('a returned screenshot error is reported without changing replay status', t
 
 for (const [mode, reason] of [['loading', undefined], ['navigate', 'navigation'], ['timeout', 'stability_timeout']] as const) {
   test(`replay checkpoint selects the right frame when the page is ${mode}`, t => {
-    const f = fixture(t, [{}, { subtask_id: 'S2' }]);
+    const f = fixture(t, [{ operation: 'navigate', input: { tab: 7, url: 'https://example.com' } }, {}, { subtask_id: 'S2' }]);
     const r = invokeReplay(f.path, f.dir, { CHECKPOINT_PAGE_CHANGE: mode });
     assert.equal(r.status, 0, r.report.stop_reason);
     const screenshot = r.report.checkpoint_screenshots[0];

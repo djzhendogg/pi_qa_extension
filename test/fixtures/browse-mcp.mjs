@@ -7,7 +7,7 @@ let created = Number(process.env.CREATED_ID || 7000);
 const selected = [];
 const image = { type: 'image', mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1sAAAAASUVORK5CYII=' };
 const readyImage = { ...image, data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADUlEQVR4nGNg+M/wHwAEAQH/bWuvTQAAAABJRU5ErkJggg==' };
-const pageChange = process.env.CHECKPOINT_PAGE_CHANGE;
+let pageChange;
 let captures = 0;
 const counts = new Map();
 class Locator {
@@ -64,7 +64,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   let result = {};
   if (req.method === 'initialize') result = { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } };
   if (req.method === 'tools/list') {
-    const names = process.env.NO_EXECUTE ? ['tabs','snapshot'] : process.env.EXECUTE_ONLY ? ['tabs','execute'] : ['tabs','execute','snapshot','click','navigate','wait_for','fill','press','drag'];
+    const names = process.env.NO_EXECUTE ? ['tabs','snapshot','navigate'] : process.env.EXECUTE_ONLY ? ['tabs','execute'] : ['tabs','execute','snapshot','click','navigate','wait_for','fill','press','drag'];
     if (process.env.CHECKPOINT_SCREENSHOTS) names.push('screenshot');
     result = { tools: names.map(name => ({ name, inputSchema: { type: 'object' } })) };
   }
@@ -92,6 +92,10 @@ for await (const line of createInterface({ input: process.stdin })) {
       } else if (args.error) throw new Error('returned Browse timeout');
       else if (name === 'navigate') value = { tab: args.tab ?? nextTab++, url: args.url };
       else {
+        if (name === 'snapshot') {
+          pageChange = process.env.CHECKPOINT_PAGE_CHANGE;
+          captures = 0;
+        }
         if (name === 'click') click(args.selector);
         value = { tab: args.tab, selected: args.selector, waited: name === 'wait_for' };
       }

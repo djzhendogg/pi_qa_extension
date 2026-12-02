@@ -50,17 +50,18 @@ export interface ReplayReport {
   steps: Array<Record<string, any>>; divergences: Array<{ toolCallId: string; subtask_id: string | null }>;
   first_divergence: { toolCallId: string; subtask_id: string | null } | null;
   last_responded_toolCallId: string | null; stop_reason: string | null;
+  baseline_screenshot: (ReplayScreenshot & { source: 'working_tab' | 'blank_tab' }) | null;
   checkpoint_screenshots: CheckpointScreenshot[];
 }
 
-type CheckpointScreenshot = { subtask_id: string } & (
-  ({ status: 'saved'; path: string } & FrameSelection) |
-  { status: 'skipped' | 'failed'; reason: string }
-);
+type ReplayScreenshot = ({ status: 'saved'; path: string } & FrameSelection) |
+  { status: 'skipped' | 'failed'; reason: string };
+type CheckpointScreenshot = ReplayScreenshot & { subtask_id: string };
 
 export function emptyReplayReport(): ReplayReport {
   return { schema_version: 1, run_id: null, exit_code: 2, verified_verdict: null, original_subtasks: [], steps: [],
-    divergences: [], first_divergence: null, last_responded_toolCallId: null, stop_reason: null, checkpoint_screenshots: [] };
+    divergences: [], first_divergence: null, last_responded_toolCallId: null, stop_reason: null,
+    baseline_screenshot: null, checkpoint_screenshots: [] };
 }
 
 function checkpointBoundaries(trajectory: Trajectory): Map<number, string[]> {
@@ -104,34 +105,61 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
     throw new Error(`Browse tool unavailable: ${operation}`);
   };
   const boundaries = checkpointBoundaries(trajectory);
+  const canCapture = tools.has('screenshot') || tools.has('execute');
   let workingTab: Tab | undefined;
   let screenshotDir: string | undefined;
+  const saveScreenshot = async (tab: Tab | undefined, filename: string): Promise<ReplayScreenshot> => {
+    if (tab === undefined) return { status: 'skipped', reason: 'No working replay tab is known' };
+    if (!canCapture) return { status: 'skipped', reason: 'Browse screenshot tool is unavailable' };
+    const capture = await captureReplayScreenshot(transport, tab, tools.has('execute'));
+    if ('reason' in capture) return { status: 'failed', reason: capture.reason };
+    try {
+      screenshotDir ??= mkdtempSync(join(reportDir, 'qa-replay-screenshots-'));
+      const path = join(screenshotDir, filename);
+      writeFileSync(path, capture.bytes, { flag: 'wx' });
+      return { status: 'saved', path, ...capture.selection };
+    } catch (error) {
+      return { status: 'failed', reason: error instanceof Error ? error.message : String(error) };
+    }
+  };
+  const captureBaseline = async (tab?: Tab) => {
+    let source: 'working_tab' | 'blank_tab' = tab === undefined ? 'blank_tab' : 'working_tab';
+    try {
+      if (tab !== undefined) {
+        report.baseline_screenshot = { source, ...await saveScreenshot(tab, 'baseline.png') };
+        if (report.baseline_screenshot.status !== 'failed') return;
+      }
+      if (!canCapture || !tools.has('tabs')) {
+        report.baseline_screenshot ??= { source, status: 'skipped', reason: 'Browse cannot capture a blank baseline' };
+        return;
+      }
+      source = 'blank_tab';
+      const opened = await transport.call('tabs', { action: 'new', id: freshName('baseline', 'blank') });
+      const blank = resultTab(opened);
+      if (opened.isError || blank === undefined) {
+        report.baseline_screenshot = { source, status: 'failed', reason: 'Browse could not open a temporary baseline tab' };
+        return;
+      }
+      try {
+        report.baseline_screenshot = { source, ...await saveScreenshot(blank, 'baseline.png') };
+      } finally {
+        await transport.call('tabs', { action: 'close', tab: blank });
+      }
+    } catch (error) {
+      report.baseline_screenshot ??= { source, status: 'failed', reason: String(error) };
+      throw error;
+    }
+  };
   const captureCheckpoints = async (afterCalls: number) => {
     for (const subtask_id of boundaries.get(afterCalls) ?? []) {
+      if (report.baseline_screenshot === null) await captureBaseline();
       const entries = report.checkpoint_screenshots;
-      if (workingTab === undefined || (!tools.has('screenshot') && !tools.has('execute'))) {
-        const reason = workingTab === undefined ? 'No working replay tab is known' : 'Browse screenshot tool is unavailable';
-        entries.push({ subtask_id, status: 'skipped', reason });
-        continue;
-      }
-      let capture;
+      const filename = `checkpoint-${String(entries.length + 1).padStart(3, '0')}.png`;
       try {
-        capture = await captureReplayScreenshot(transport, workingTab, tools.has('execute'));
+        entries.push({ subtask_id, ...await saveScreenshot(workingTab, filename) });
       } catch (error) {
         entries.push({ subtask_id, status: 'failed', reason: String(error) });
         throw error;
-      }
-      if ('reason' in capture) {
-        entries.push({ subtask_id, status: 'failed', reason: capture.reason });
-        continue;
-      }
-      try {
-        screenshotDir ??= mkdtempSync(join(reportDir, 'qa-replay-screenshots-'));
-        const path = join(screenshotDir, `checkpoint-${String(entries.length + 1).padStart(3, '0')}.png`);
-        writeFileSync(path, capture.bytes, { flag: 'wx' });
-        entries.push({ subtask_id, status: 'saved', path, ...capture.selection });
-      } catch (error) {
-        entries.push({ subtask_id, status: 'failed', reason: error instanceof Error ? error.message : String(error) });
       }
     }
   };
@@ -220,7 +248,10 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
         workingTab = undefined;
       }
     } else if (!result.isError && call.operation !== 'status' && (call.operation !== 'tabs' || input.action === 'new')) {
-      workingTab = outputTab({ ...result, toolName: call.toolName, input }) ?? workingTab;
+      const observedTab = outputTab({ ...result, toolName: call.toolName, input });
+      workingTab = observedTab ?? workingTab;
+      const pageObserved = call.operation !== 'tabs' || (typeof input.url === 'string' && /^https?:\/\//i.test(input.url));
+      if (report.baseline_screenshot === null && observedTab !== undefined && pageObserved) await captureBaseline(observedTab);
     }
     if (boundaries.has(index + 1)) await captureCheckpoints(index + 1);
   }
