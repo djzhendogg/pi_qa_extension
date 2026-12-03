@@ -21,7 +21,11 @@ export interface RecordedResult {
 }
 export interface Trajectory {
   run_id: string;
-  calls: Array<RecordedCall & { outcome: RecordedResult; resolved_ref?: ResolvedRef }>;
+  calls: Array<RecordedCall & {
+    outcome: RecordedResult;
+    resolved_ref?: ResolvedRef;
+    resolved_fields?: Record<number, ResolvedRef>;
+  }>;
   report: Record<string, unknown>;
 }
 

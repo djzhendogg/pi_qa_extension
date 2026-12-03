@@ -75,7 +75,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   let result = {};
   if (req.method === 'initialize') result = { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } };
   if (req.method === 'tools/list') {
-    const names = process.env.NO_EXECUTE ? ['tabs','snapshot','navigate'] : process.env.EXECUTE_ONLY ? ['tabs','execute'] : ['tabs','execute','snapshot','click','navigate','wait_for','fill','press','drag'];
+    const names = process.env.NO_EXECUTE ? ['tabs','snapshot','navigate'] : process.env.EXECUTE_ONLY ? ['tabs','execute'] : ['tabs','execute','snapshot','click','navigate','wait_for','fill','press','drag','hover','eval'];
     if (process.env.CHECKPOINT_SCREENSHOTS) names.push('screenshot');
     result = { tools: names.map(name => ({ name, inputSchema: { type: 'object' } })) };
   }
@@ -93,6 +93,7 @@ for await (const line of createInterface({ input: process.stdin })) {
       else if (name === 'execute') {
         value = await vm.runInNewContext(`(async () => { ${args.code} })()`, { page, browse: {
           async snapshot(input) { return { tab: input.tab }; },
+          async eval(input) { return input; },
           async click(input) { return click(input.selector ?? input); },
           async press(input) { selected.push(input.key); return true; },
           async drag(input) { selected.push(input.from, input.to); return true; },
@@ -102,6 +103,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         }, selected, created, ref() { throw new Error('stale ref executed'); }, setTimeout: scriptTimeout });
       } else if (args.error) throw new Error('returned Browse timeout');
       else if (name === 'navigate') value = { tab: args.tab ?? nextTab++, url: args.url };
+      else if (name === 'eval') value = args;
       else {
         if (name === 'snapshot') {
           pageChange = process.env.CHECKPOINT_PAGE_CHANGE;

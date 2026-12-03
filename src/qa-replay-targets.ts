@@ -1,49 +1,5 @@
 import ts from 'typescript';
 
-/** Selectors identify the target or a positioned container with a typed descendant. */
-export function identifiableSelector(selector: string): boolean {
-  // Split selector chains outside quoted values.
-  const chain: string[] = [];
-  let start = 0, quote = '', brackets = 0;
-  for (let i = 0; i < selector.length; i++) {
-    const c = selector[i];
-    if (quote) { if (c === '\\') i++; else if (c === quote) quote = ''; continue; }
-    if (c === '"' || c === "'") quote = c;
-    else if (c === '[') brackets++;
-    else if (c === ']') brackets--;
-    else if (!brackets && selector.slice(i, i + 2) === '>>') { chain.push(selector.slice(start, i).trim()); start = i + 2; i++; }
-  }
-  chain.push(selector.slice(start).trim());
-  while (chain.length > 1 && /^visible=(?:true|false)$/.test(chain.at(-1)!)) chain.pop();
-  if (chain.length >= 3 && /^(?:css=)?[a-z][a-z0-9-]*$/i.test(chain.at(-1)!)
-    && /^nth=-?\d+$/.test(chain.at(-2)!) && identifiableSelector(chain.at(-3)!)) return true;
-  while (chain.length > 1 && /^(?:nth=-?\d+|visible=(?:true|false))$/.test(chain.at(-1)!)) chain.pop();
-  const target = chain.at(-1) ?? '';
-  if (/^(?:internal:)?role=/.test(target)) return /\[name=(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+')s?\]/.test(target);
-  if (/^internal:(?:text|label)=/.test(target)) return /^internal:(?:text|label)=(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+')s$/.test(target);
-  if (/^(?:text|label|testid)=\S/.test(target)) return true;
-  if (/^internal:testid=/.test(target)) return /\[data-testid=(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+')s\]/.test(target);
-  if (/^internal:attr=/.test(target)) return /^internal:attr=\[(?:title|placeholder|alt)=(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+')s\]$/.test(target);
-
-  // Only positive identity on the final CSS compound counts. Attribute values
-  // and pseudo-class arguments can themselves contain selector-like text.
-  const css = target.replace(/^css=/, '');
-  if (/^[\w:-]+=/.test(css)) return false;
-  const tokens = /\\.|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\[(?:\\.|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\]"'\\])*\]|\/\*[\s\S]*?\*\/|\|\||[.#][\w-]+|[\s\S]/g;
-  const exactAttribute = /^\[\s*(?:id|data-[\w-]+|href|aria-label|aria-labelledby|name|title|placeholder|alt|for)\s*=\s*(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+'|-?[_a-zA-Z][\w-]*)\s*\]$/;
-  let depth = 0;
-  let identity = false;
-  for (const [token] of css.matchAll(tokens)) {
-    if (token === '(') depth++;
-    else if (token === ')') depth--;
-    else if (depth === 0) {
-      if (token === ',' || token === '[' || token === ']') return false;
-      if (token === '||' || /^[\s>+~]$/.test(token)) identity = false;
-      else if (/^[.#][\w-]+$/.test(token) || exactAttribute.test(token)) identity = true;
-    }
-  }
-  return depth === 0 && identity;
-}
 export const targetFailure = 'QA_REPLAY_UNCONFIRMED_TARGET:';
 
 // Shared by top-level preflights and the in-script guard. This only retries reads.
@@ -79,14 +35,19 @@ export async function withCoordinateClickPauses<T>(click: () => Promise<T>): Pro
 }
 
 export function actionSelectors(operation: string, input: Record<string, unknown>): unknown[] {
-  if (operation === 'click' && Number.isFinite(input.x) && Number.isFinite(input.y)
+  if (['click','hover'].includes(operation) && Number.isFinite(input.x) && Number.isFinite(input.y)
     && input.selector === undefined && input.ref === undefined) return [];
-  if (operation === 'drag') return [input.from, input.to].map(value =>
-    value && typeof value === 'object' && !Array.isArray(value)
-      ? 'ref' in value || 'x' in value || 'y' in value ? undefined : (value as Record<string, unknown>).selector
-      : value);
+  if (operation === 'drag') return [input.from, input.to].flatMap(value => {
+    if (typeof value === 'string') return [/^@?(?:f\d+)?[ea]\d+$/.test(value) ? undefined : value];
+    if (!value || typeof value !== 'object' || Array.isArray(value) || 'ref' in value) return [undefined];
+    const { selector, x, y } = value as Record<string, unknown>;
+    if (selector === undefined && Number.isFinite(x) && Number.isFinite(y)) return [];
+    return [selector];
+  });
+  if (operation === 'fill' && Array.isArray(input.fields)) return input.fields.map(field =>
+    field && typeof field === 'object' && !Array.isArray(field) && !('ref' in field) ? field.selector : undefined);
   if (['click','fill','type','select','hover','upload'].includes(operation)) return [input.selector];
-  if (['press','scroll'].includes(operation) && input.selector !== undefined) return [input.selector];
+  if (['press','scroll','eval'].includes(operation) && input.selector !== undefined) return [input.selector];
   return [];
 }
 
@@ -96,15 +57,14 @@ export function guardedExecute(code: string): string {
   const only = tree.statements.length === 1 ? tree.statements[0] : undefined;
   const body = only && ts.isExpressionStatement(only) ? `return (${only.expression.getText(tree)});` : code;
   return `const __qaReplayGuard = (() => {
-    const identifiable = ${identifiableSelector.toString()};
     const selectors = ${actionSelectors.toString()};
     const check = ${targetCountCheck.toString()};
     const withCoordinateClickPauses = ${withCoordinateClickPauses.toString()};
     let failure = '';
     const stop = reason => { failure = ${JSON.stringify(targetFailure)} + reason; throw new Error(failure); };
     const confirm = async (locator, timeout) => {
-      if (locator._ref || typeof locator._selector !== 'string' || !identifiable(locator._selector)) {
-        stop('locator has no verifiable identity');
+      if (locator._ref || typeof locator._selector !== 'string' || !locator._selector.trim()) {
+        stop('locator has no valid selector');
       }
       let result;
       try { result = await check(locator, timeout); }
@@ -157,7 +117,7 @@ export function guardedExecute(code: string): string {
           return withCoordinateClickPauses(() => original.call(this, args));
         }
         for (const selector of targets) {
-          if (typeof selector !== 'string') stop('browse action has no verifiable locator');
+          if (typeof selector !== 'string' || !selector.trim()) stop('browse action has no valid selector');
           await confirm(page.locator(selector), args.timeout);
         }
         const result = await original.call(this, args);

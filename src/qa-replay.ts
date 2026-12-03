@@ -5,9 +5,22 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { outputTab } from './qa-diagnostics.ts';
 import { BrowseTransport } from './browse-transport.ts';
 import type { BrowseResult, RecordedCall, RecordedResult, Trajectory, Tab } from './qa-trajectory.ts';
-import { guardedExecute, identifiableSelector, actionSelectors, unsupportedScript, targetCheckScript, targetFailure, withCoordinateClickPauses } from './qa-replay-targets.ts';
+import { guardedExecute, actionSelectors, unsupportedScript, targetCheckScript, targetFailure, withCoordinateClickPauses } from './qa-replay-targets.ts';
 import { captureReplayScreenshot, type FrameSelection } from './qa-replay-screenshot.ts';
 import { compactSnapshotSelectors, type ResolvedRef } from './qa-replay-refs.ts';
+
+const snapshotHistoryLimit = 10;
+
+type Snapshot = { id: string; selectors?: Map<string, string> };
+
+function resolveSnapshotRef(history: Snapshot[] | undefined, ref: unknown): ResolvedRef | undefined {
+  if (typeof ref !== 'string') return undefined;
+  const key = ref.replace(/^@/, '');
+  for (const snapshot of history ?? []) {
+    const selector = snapshot.selectors?.get(key);
+    if (selector) return { ref, selector, snapshot_tool_call_id: snapshot.id };
+  }
+}
 
 function object(value: unknown): value is Record<string, any> { return !!value && typeof value === 'object' && !Array.isArray(value); }
 export function readTrajectory(path: string): Trajectory {
@@ -24,8 +37,9 @@ export function readTrajectory(path: string): Trajectory {
   const calls: RecordedCall[] = [];
   const starts = new Map<string, RecordedCall>();
   const results = new Map<string, RecordedResult>();
-  const snapshots = new Map<string, { id: string; selectors?: Map<string, string> }>();
+  const snapshots = new Map<string, Snapshot[]>();
   const resolvedRefs = new Map<string, ResolvedRef>();
+  const resolvedFields = new Map<string, Record<number, ResolvedRef>>();
   for (const event of events) {
     if (!object(event) || typeof event.toolCallId !== 'string' || (event.logical_tab !== null && typeof event.logical_tab !== 'string')) throw new Error('Invalid trajectory record');
     if (event.type === 'call') {
@@ -39,17 +53,28 @@ export function readTrajectory(path: string): Trajectory {
       starts.set(event.toolCallId, event as RecordedCall);
       calls.push(event as RecordedCall);
       const tab = event.logical_tab;
-      if (event.operation === 'snapshot' && tab) snapshots.set(tab, { id: event.toolCallId });
-      else if (['snapshot', 'aria_snapshot', 'navigate', 'close', 'close_tab', 'tab_close'].includes(event.operation)) {
+      const isSnapshot = event.operation === 'snapshot' || event.operation === 'aria_snapshot';
+      if (isSnapshot && tab) {
+        const history = snapshots.get(tab) ?? [];
+        history.unshift({ id: event.toolCallId });
+        if (history.length > snapshotHistoryLimit) history.pop();
+        snapshots.set(tab, history);
+      } else if (isSnapshot || ['navigate', 'close', 'close_tab', 'tab_close'].includes(event.operation)) {
         if (tab) snapshots.delete(tab);
         else snapshots.clear();
       } else if (['execute', 'session_new', 'session_use', 'session_reset', 'session_delete', 'session_adopt'].includes(event.operation)
         || event.operation === 'tabs' && event.input.action === 'close') snapshots.clear();
-      const ref = event.input.ref;
-      if (tab && typeof ref === 'string') {
-        const snapshot = snapshots.get(tab);
-        const selector = snapshot?.selectors?.get(ref.replace(/^@/, ''));
-        if (snapshot && selector) resolvedRefs.set(event.toolCallId, { ref, selector, snapshot_tool_call_id: snapshot.id });
+      const history = tab ? snapshots.get(tab) : undefined;
+      const resolved = resolveSnapshotRef(history, event.input.ref);
+      if (resolved) resolvedRefs.set(event.toolCallId, resolved);
+      if (event.operation === 'fill' && Array.isArray(event.input.fields)) {
+        const fields: Record<number, ResolvedRef> = {};
+        event.input.fields.forEach((field, index) => {
+          if (!object(field)) return;
+          const target = resolveSnapshotRef(history, field.ref);
+          if (target) fields[index] = target;
+        });
+        if (Object.keys(fields).length) resolvedFields.set(event.toolCallId, fields);
       }
     } else if (event.type === 'result') {
       if (!starts.has(event.toolCallId) || results.has(event.toolCallId) || typeof event.isError !== 'boolean'
@@ -57,8 +82,8 @@ export function readTrajectory(path: string): Trajectory {
       const recorded = event as RecordedResult;
       results.set(recorded.toolCallId, recorded);
       const source = starts.get(event.toolCallId)!;
-      const snapshot = source.logical_tab && snapshots.get(source.logical_tab);
-      if (snapshot && snapshot.id === event.toolCallId && recorded.logical_tab === source.logical_tab) {
+      const snapshot = source.logical_tab && snapshots.get(source.logical_tab)?.find(entry => entry.id === recorded.toolCallId);
+      if (snapshot && recorded.logical_tab === source.logical_tab) {
         snapshot.selectors = compactSnapshotSelectors(source, recorded.result);
       }
     } else throw new Error('Unknown trajectory record');
@@ -66,6 +91,7 @@ export function readTrajectory(path: string): Trajectory {
   if (calls.length !== results.size) throw new Error('Incomplete trajectory: call has no result');
   return { run_id: head.run_id, calls: calls.map(call => ({
     ...call, outcome: results.get(call.toolCallId)!, resolved_ref: resolvedRefs.get(call.toolCallId),
+    resolved_fields: resolvedFields.get(call.toolCallId),
   })), report: end.report };
 }
 
@@ -204,14 +230,26 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
       recorded: call.outcome.result, execution: 'not_executed' };
     report.steps.push(step);
     let input = structuredClone(call.input);
-    if (call.operation !== 'click' && ('x' in input || 'y' in input)) {
+    if (call.operation !== 'click' && call.operation !== 'hover' && ('x' in input || 'y' in input)) {
       throw new Error(`Unconfirmed target for ${call.toolCallId}: coordinates have no verified locator`);
     }
-    if ('ref' in input) {
+    if (call.operation === 'fill' && Array.isArray(input.fields)) {
+      input.fields.forEach((field, index) => {
+        if (!object(field) || !('ref' in field)) return;
+        const resolved = call.resolved_fields?.[index];
+        if (!resolved) {
+          throw new Error(`Unconfirmed target for ${call.toolCallId} fields[${index}]: ref ${String(field.ref)} has no verified locator in recorded snapshot history`);
+        }
+        delete field.ref;
+        field.selector = resolved.selector;
+      });
+      delete input.ref;
+      if (call.resolved_fields) step.resolved_fields = call.resolved_fields;
+    } else if ('ref' in input) {
       const resolved = call.resolved_ref;
       if (!resolved || call.operation === 'drag'
-        || !actionSelectors(call.operation, { ...input, selector: resolved.selector }).length) {
-        throw new Error(`Unconfirmed target for ${call.toolCallId}: ref ${String(input.ref)} has no verified locator in the current recorded snapshot`);
+        || (!['wait_for', 'screenshot'].includes(call.operation) && !actionSelectors(call.operation, { ...input, selector: resolved.selector }).length)) {
+        throw new Error(`Unconfirmed target for ${call.toolCallId}: ref ${String(input.ref)} has no verified locator in recorded snapshot history`);
       }
       delete input.ref;
       input.selector = resolved.selector;
@@ -224,8 +262,8 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
       if (unsupported) throw new Error(`${call.toolCallId}: ${unsupported}`);
     }
     const selectors = actionSelectors(call.operation, input).map(selector => {
-      if (typeof selector !== 'string' || !identifiableSelector(selector)) {
-        throw new Error(`Unconfirmed target for ${call.toolCallId}: selector has no verifiable identity`);
+      if (typeof selector !== 'string' || !selector.trim()) {
+        throw new Error(`Unconfirmed target for ${call.toolCallId}: expected a selector or supported coordinates`);
       }
       return selector;
     });

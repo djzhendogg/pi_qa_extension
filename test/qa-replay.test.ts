@@ -160,8 +160,7 @@ test('status mismatches in both directions continue to the final call', t => {
   assert.equal(r.report.steps[2].execution, 'responded');
 });
 
-for (const input of [{ tab: 7, ref: 'e12' }, { tab: 7, selector: 'role=button[name="Missing"]', timeout: 0 }, { tab: 7, selector: 'role=button[name="WrongName"]', timeout: 0 }, { tab: 7, selector: 'role=button[name="Ambiguous"]' }, { tab: 7, selector: 'button' },
-  { tab: 7, selector: '#orders >> button >> nth=0' }, { tab: 7, selector: 'internal:role=button[name="Save"i]' }]) {
+for (const input of [{ tab: 7, ref: 'e12' }, { tab: 7, selector: 'role=button[name="Missing"]', timeout: 0 }, { tab: 7, selector: 'role=button[name="WrongName"]', timeout: 0 }, { tab: 7, selector: 'role=button[name="Ambiguous"]' }]) {
   test(`unconfirmed target stops before action: ${JSON.stringify(input)}`, t => {
     const f = fixture(t, [{ operation: 'click', input }]);
     const r = invokeReplay(f.path, f.dir);
@@ -216,9 +215,17 @@ test('replays exact CSS attributes and class selectors across Browse action APIs
   assert.equal(r.report.steps[2].replayed.isError, false);
 });
 
-for (const selector of ['.menu > button', 'button:not(.menu)', 'button:not([title="Menu"])',
-  'button[style=".menu"]', '.menu, button', '[aria-expanded="true"]', 'xpath=//custom.button',
-  '.Ambiguous', '.LateAmbiguous']) {
+test('accepts a plain selector when the live count is one in both action APIs', t => {
+  const f = fixture(t, [
+    { operation: 'click', input: { tab: 7, selector: 'button' } },
+    { operation: 'execute', input: { tab: 7, code: 'await page.locator("input").fill("value"); return selected;' } },
+  ]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.deepEqual(JSON.parse(r.report.steps[1].replayed.content[0].text), ['button', 'value']);
+});
+
+for (const selector of ['.Ambiguous', '.LateAmbiguous']) {
   test(`replay refuses unconfirmed CSS target ${selector}`, t => {
     const f = fixture(t, [{ operation: 'click', input: { tab: 7, selector } }]);
     const r = invokeReplay(f.path, f.dir);
@@ -477,21 +484,125 @@ test('resolves a compact ref after eval from the latest snapshot of the same tab
   });
 });
 
-for (const scenario of ['ambiguous', 'navigated', 'late', 'delta', 'replaced', 'iframe', 'ambiguous replay']) {
+test('resolves a compact ref in the tenth snapshot but skips the eleventh', t => {
+  const f = fixture(t, [
+    ...Array.from({ length: 11 }, () => ({ operation: 'snapshot', input: { tab: 7 } })),
+    { operation: 'click', input: { tab: 7, ref: 'e14' } },
+    { operation: 'click', input: { tab: 7, ref: 'e11' } },
+  ]);
+  for (let index = 0; index < 11; index++) {
+    (f.events[2 * index + 2] as any).result.content[0].text = '- button "Unrelated" [ref=e99]';
+  }
+  (f.events[2] as any).result.content[0].text = '- button "Expired" [ref=e11]';
+  (f.events[4] as any).result.content[0].text = '- button "In range" [ref=e14]';
+  writeFileSync(f.path, f.events.map(e => JSON.stringify(e)).join('\n') + '\n');
+
+  const { calls } = readTrajectory(f.path);
+  assert.deepEqual(calls[11].resolved_ref, {
+    ref: 'e14', selector: 'internal:role=button[name="In range"s]', snapshot_tool_call_id: 'call-1',
+  });
+  assert.equal(calls[12].resolved_ref, undefined);
+});
+
+for (const executeOnly of [false, true]) {
+  test(`replays eval with a verified selector in place of its ref (execute-only: ${executeOnly})`, t => {
+    const expression = '(element, suffix) => element.textContent + suffix';
+    const f = fixture(t, [{}, { operation: 'eval', input: { tab: 7, ref: 'e14', expression, arg: '!' } }]);
+    (f.events[2] as any).result.content[0].text = '- button "Save" [ref=e14]';
+    writeFileSync(f.path, f.events.map(e => JSON.stringify(e)).join('\n') + '\n');
+
+    const r = invokeReplay(f.path, f.dir, executeOnly ? { EXECUTE_ONLY: '1' } : {});
+    assert.equal(r.status, 0, r.report.stop_reason);
+    const selector = 'internal:role=button[name="Save"s]';
+    assert.deepEqual(JSON.parse(r.report.steps[1].replayed.content[0].text), { tab: 100, expression, arg: '!', selector });
+    assert.deepEqual(r.report.steps[1].resolved_target, { ref: 'e14', selector, snapshot_tool_call_id: 'call-0' });
+  });
+}
+
+test('resolves refs in find output and ARIA while skipping unrelated lines and iframe descendants', t => {
+  const f = fixture(t, [
+    { operation: 'snapshot', input: { tab: 7, find: 'Save' } },
+    { operation: 'aria_snapshot', input: { tab: 7 } },
+    ...['e14', 'e15', 'a4', 'f1a3'].map(ref => ({ operation: 'click', input: { tab: 7, ref } })),
+  ]);
+  (f.events[2] as any).result.content[0].text = [
+    '2 matching snapshot lines:', '...', '- table', '  | Column | Value |',
+    '- button "Save" [ref=e14]', '- button "Save" [ref=e15]',
+  ].join('\n');
+  (f.events[4] as any).result.content[0].text = [
+    '- main:', '  - iframe "Embedded" [src=example.com] [ref=a2]:',
+    '    - button "Close" [ref=f1a3]', '    - ...', '  - button "Close" [active] [ref=a4]:',
+  ].join('\n');
+  writeFileSync(f.path, f.events.map(e => JSON.stringify(e)).join('\n') + '\n');
+
+  assert.deepEqual(readTrajectory(f.path).calls.slice(2).map(call => call.resolved_ref?.selector), [
+    'internal:role=button[name="Save"s] >> nth=0', 'internal:role=button[name="Save"s] >> nth=1',
+    'internal:role=button[name="Close"s]', undefined,
+  ]);
+});
+
+test('rewrites nested fill refs and records their resolved selectors by field index', t => {
+  const f = fixture(t, [{}, { operation: 'fill', input: { tab: 7, fields: [
+    { ref: 'e14', value: 'Example' }, { selector: 'input[type=checkbox]', checked: false },
+  ] } }]);
+  (f.events[2] as any).result.content[0].text = '- textbox "Name" [ref=e14]';
+  writeFileSync(f.path, f.events.map(e => JSON.stringify(e)).join('\n') + '\n');
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 0, r.report.stop_reason);
+  const selector = 'internal:role=textbox[name="Name"s]';
+  assert.deepEqual(r.report.steps[1].resolved_fields, { 0: { ref: 'e14', selector, snapshot_tool_call_id: 'call-0' } });
+  assert.deepEqual(r.calls.find(c => c.name === 'fill').args.fields, [
+    { selector, value: 'Example' }, { selector: 'input[type=checkbox]', checked: false },
+  ]);
+});
+
+test('checks every fill target before submitting a batch', t => {
+  const f = fixture(t, [{ operation: 'fill', input: { tab: 7, fields: [
+    { selector: '#name', value: 'Example' }, { selector: '#Ambiguous', checked: false },
+  ] } }]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 2);
+  assert.match(r.report.stop_reason, /matched 2/);
+  assert.equal(r.calls.some(c => c.name === 'fill'), false);
+});
+
+test('replays coordinate hover and both point and mixed drag endpoints', t => {
+  const from = { x: 0, y: 30 };
+  const to = { x: 14.5, y: 80 };
+  const f = fixture(t, [
+    { operation: 'hover', input: { tab: 7, ...from } },
+    { operation: 'drag', input: { tab: 7, from, to } },
+    { operation: 'drag', input: { tab: 7, from, to: { selector: 'article' } } },
+  ]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.deepEqual(r.calls.filter(c => c.name === 'hover' || c.name === 'drag').map(c => c.args), [
+    { tab: 100, ...from }, { tab: 100, from, to }, { tab: 100, from, to: { selector: 'article' } },
+  ]);
+});
+
+test('submits wait and screenshot without a selector count preflight', t => {
+  const f = fixture(t, [
+    { operation: 'wait_for', input: { tab: 7, selector: '#Missing', state: 'hidden' } },
+    { operation: 'screenshot', input: { tab: 7, selector: '#Missing' } },
+  ]);
+  const r = invokeReplay(f.path, f.dir, { CHECKPOINT_SCREENSHOTS: '1' });
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.deepEqual(r.calls.filter(c => c.args.selector === '#Missing').map(c => c.name), ['wait_for', 'screenshot']);
+  assert.equal(r.calls.some(c => c.name === 'execute' && c.args.code.includes('#Missing')), false);
+});
+
+for (const scenario of ['navigated', 'late', 'delta', 'iframe', 'ambiguous replay']) {
   test(`stops before clicking a compact ref with ${scenario} evidence`, t => {
     const snapshot: Step = { operation: 'snapshot', input: { tab: 7 } };
     const click: Step = { operation: 'click', input: { tab: 7, ref: 'e14' } };
-    const extra: Step[] = scenario === 'navigated' ? [{ operation: 'navigate', input: { tab: 7, url: 'https://example.com' } }]
-      : scenario === 'replaced' ? [snapshot] : [];
+    const extra: Step[] = scenario === 'navigated' ? [{ operation: 'navigate', input: { tab: 7, url: 'https://example.com' } }] : [];
     if (scenario === 'delta') snapshot.input!.delta = true;
     const f = fixture(t, [snapshot, ...extra, click]);
-    (f.events[2] as any).result.content[0].text = scenario === 'ambiguous'
-      ? '- button "text" [ref=e14]\n- button "text" [ref=e22]'
-      : scenario === 'ambiguous replay' ? '- button "Ambiguous" [ref=e14]'
+    (f.events[2] as any).result.content[0].text = scenario === 'ambiguous replay' ? '- button "Ambiguous" [ref=e14]'
       : scenario === 'iframe' ? '- iframe "embedded"\n  - button "text" [ref=e14]'
       : '- button "text" [ref=e14]';
     if (scenario === 'late') [f.events[2], f.events[3]] = [f.events[3], f.events[2]];
-    if (scenario === 'replaced') (f.events[4] as any).result.content[0].text = '- button "text" [ref=e99]';
     writeFileSync(f.path, f.events.map(e => JSON.stringify(e)).join('\n') + '\n');
     const r = invokeReplay(f.path, f.dir);
     assert.equal(r.status, 2, r.report.stop_reason);
