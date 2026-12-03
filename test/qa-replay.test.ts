@@ -132,6 +132,31 @@ for (const input of [{ tab: 7, ref: 'e12' }, { tab: 7, selector: 'role=button[na
   });
 }
 
+test('replays the unique input inside the first filter in both action APIs', t => {
+  const selector = '.filter-item >> nth=0 >> input';
+  const f = fixture(t, [
+    { operation: 'fill', input: { tab: 7, selector, text: '10' } },
+    { operation: 'execute', input: { tab: 7, code: `
+      await page.locator('.filter-item').first().locator('input').fill('20');
+      return selected;
+    ` } },
+  ]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.equal(r.calls.find(c => c.name === 'fill').args.selector, selector);
+  assert.deepEqual(JSON.parse(r.report.steps[1].replayed.content[0].text), ['20']);
+});
+
+test('rejects multiple inputs inside a positional container before filling', t => {
+  const f = fixture(t, [{ operation: 'fill', input: {
+    tab: 7, selector: '.Ambiguous >> nth=0 >> input', text: '10',
+  } }]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 2);
+  assert.match(r.report.stop_reason, /matched 2/);
+  assert.equal(r.calls.some(c => c.name === 'fill'), false);
+});
+
 test('replays exact CSS attributes and class selectors across Browse action APIs', t => {
   const f = fixture(t, [
     { operation: 'click', input: { tab: 7, selector: "span[title='text']" } },

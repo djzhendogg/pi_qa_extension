@@ -1,9 +1,8 @@
 import ts from 'typescript';
 
-/** Selectors themselves carry the target's checkable identity. Broad CSS is insufficient. */
+/** Selectors identify the target or a positioned container with a typed descendant. */
 export function identifiableSelector(selector: string): boolean {
-  // Split selector chains outside quoted values; identity must describe the target,
-  // not merely some ancestor. Keep an explicit positional suffix after identity.
+  // Split selector chains outside quoted values.
   const chain: string[] = [];
   let start = 0, quote = '', brackets = 0;
   for (let i = 0; i < selector.length; i++) {
@@ -15,6 +14,9 @@ export function identifiableSelector(selector: string): boolean {
     else if (!brackets && selector.slice(i, i + 2) === '>>') { chain.push(selector.slice(start, i).trim()); start = i + 2; i++; }
   }
   chain.push(selector.slice(start).trim());
+  while (chain.length > 1 && /^visible=(?:true|false)$/.test(chain.at(-1)!)) chain.pop();
+  if (chain.length >= 3 && /^(?:css=)?[a-z][a-z0-9-]*$/i.test(chain.at(-1)!)
+    && /^nth=-?\d+$/.test(chain.at(-2)!) && identifiableSelector(chain.at(-3)!)) return true;
   while (chain.length > 1 && /^(?:nth=-?\d+|visible=(?:true|false))$/.test(chain.at(-1)!)) chain.pop();
   const target = chain.at(-1) ?? '';
   if (/^(?:internal:)?role=/.test(target)) return /\[name=(?:"(?:\\.|[^"\\])+"|'(?:\\.|[^'\\])+')s?\]/.test(target);
