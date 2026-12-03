@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { QaTrajectory } from '../src/qa-trajectory.ts';
-import { recordedTargetError } from '../src/qa-target-error.ts';
+import { missingTargetFromCheck, recordedTargetError, sameTargetError } from '../src/qa-target-error.ts';
 
 test('recording preserves the full missing-selector error and stores normalized target metadata', t => {
   const dir = mkdtempSync(join(process.cwd(), '.qa-test-target-'));
@@ -33,4 +33,34 @@ for (const text of ['No element matches selector: #Missing (waited 10000 ms)',
 test('conflicting target diagnostics cannot authorize a skip', () => {
   assert.equal(recordedTargetError({ isError: true, content: ['#Missing', '#Other'].map(selector =>
     ({ type: 'text', text: `No element matches selector: ${selector}` })) }), undefined);
+});
+
+test('JSON-quoted selectors match the unescaped replay selector', () => {
+  const selector = '.item:text-is("Missing")';
+  const expected = recordedTargetError({ isError: true, content: [{ type: 'text',
+    text: String.raw`No element matches selector ".item:text-is(\"Missing\")" (waited 100 ms)` }] });
+  assert.deepEqual(expected, { kind: 'not_found', selector });
+  assert.equal(sameTargetError(expected, { kind: 'not_found', selector }), true);
+});
+
+test('replay checks tolerate surrounding whitespace', () => {
+  assert.deepEqual(missingTargetFromCheck('\nselector matched 0, expected exactly one\n', '#Missing'),
+    { kind: 'not_found', selector: '#Missing' });
+});
+
+test('multiple-match diagnostics normalize wording and retain the match count', () => {
+  const expected = recordedTargetError({ isError: true, content: [{ type: 'text',
+    text: 'Selector "#Ambiguous" matched 2 elements; it must match one' }] });
+  assert.deepEqual(expected, { kind: 'multiple_matches', selector: '#Ambiguous', count: 2 });
+  const actual = missingTargetFromCheck('\nselector matched 2 elements, expected exactly one', '#Ambiguous');
+  assert.deepEqual(actual, expected);
+  assert.equal(sameTargetError(expected, actual!), true);
+  assert.equal(sameTargetError(expected, missingTargetFromCheck('selector matched 3, expected exactly one', '#Ambiguous')!), false);
+  assert.equal(sameTargetError(expected, { kind: 'not_found', selector: '#Ambiguous' }), false);
+});
+
+test('recorded Browse matches diagnostic decodes its quoted selector', () => {
+  const expected = recordedTargetError({ isError: true, content: [{ type: 'text',
+    text: String.raw`selector ".el-aination .el-pager li:has-text(\"2\")" matches 2 elements; it must match one.` }] });
+  assert.deepEqual(expected, { kind: 'multiple_matches', selector: '.el-aination .el-pager li:has-text("2")', count: 2 });
 });

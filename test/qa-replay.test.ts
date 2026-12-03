@@ -40,6 +40,19 @@ test('each recorded missing selector permits continuation through repeated corre
   assert.equal(r.report.checkpoint_screenshots.length, 1);
 });
 
+for (const operation of ['click', 'execute']) {
+  test(`replay recognizes a recorded multiple-match error in ${operation}`, t => {
+    const input = operation === 'click' ? { tab: 7, selector: '#Ambiguous:has-text("2")' }
+      : { tab: 7, code: 'await page.locator(\'#Ambiguous:has-text("2")\').click();' };
+    const f = fixture(t, [{ operation, input, isError: true,
+      errorText: String.raw`selector "#Ambiguous:has-text(\"2\")" matches 2 elements; it must match one.` }, {}]);
+    const r = invokeReplay(f.path, f.dir);
+    assert.equal(r.status, 0, r.report.stop_reason);
+    assert.equal(r.report.steps[0].execution, 'expected_target_error');
+    assert.equal(r.calls.some(c => c.name === 'click'), false);
+  });
+}
+
 for (const errorText of ['No element matches selector "#Other" (waited 9999 ms)',
   'No element matches selector: #Missing (waited 100 ms',
   'No element matches selector: #Missing waited 100 ms)',

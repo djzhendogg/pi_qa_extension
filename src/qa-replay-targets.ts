@@ -86,9 +86,11 @@ export function guardedExecute(code: string, expectedError?: TargetError): strin
       catch (error) { stop('could not check locator ' + locator._selector + ': ' + String(error)); }
       if (result !== 1) {
         const missing = missingTarget(result, locator._selector);
-        if (allowExpected && missing && expectedError?.kind === missing.kind && expectedError.selector === missing.selector) {
+        if (allowExpected && missing && sameTarget(expectedError, missing)) {
           // A matching native failure is catchable. Unexpected guard failures remain sticky.
-          throw new Error('No element matches selector "' + locator._selector + '"');
+          throw new Error(missing.kind === 'not_found'
+            ? 'No element matches selector "' + locator._selector + '"'
+            : 'selector ' + JSON.stringify(locator._selector) + ' matches ' + missing.count + ' elements; it must match one.');
         }
         stop(result + ': ' + locator._selector);
       }
