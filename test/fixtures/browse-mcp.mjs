@@ -40,6 +40,9 @@ function click(target) {
 class Mouse {
   async click(x, y, options = {}) { return click({ x, y, ...options }); }
   async dblclick(x, y, options = {}) { return this.click(x, y, { ...options, clickCount: 2 }); }
+  async move(x, y, options = {}) { selected.push(['move', x, y, options]); }
+  async down() { selected.push('down'); }
+  async up() { selected.push('up'); }
 }
 class Page {
   mouse = new Mouse();
@@ -95,6 +98,7 @@ for await (const line of createInterface({ input: process.stdin })) {
           async snapshot(input) { return { tab: input.tab }; },
           async eval(input) { return input; },
           async click(input) { return click(input.selector ?? input); },
+          async hover(input) { selected.push(input); return true; },
           async press(input) { selected.push(input.key); return true; },
           async drag(input) { selected.push(input.from, input.to); return true; },
           async navigate(input) { selected.push(input.tab); return input; },

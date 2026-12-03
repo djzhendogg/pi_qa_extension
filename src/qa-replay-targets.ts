@@ -146,10 +146,10 @@ export function unsupportedScript(code: string): string | undefined {
     }
     if (ts.isPropertyAccessExpression(node) && ['mouse', 'keyboard', 'touchscreen'].includes(node.name.text)) {
       const method = node.parent;
-      const mouseClick = node.name.text === 'mouse' && ts.isPropertyAccessExpression(method)
-        && ['click', 'dblclick'].includes(method.name.text)
+      const mouseAction = node.name.text === 'mouse' && ts.isPropertyAccessExpression(method)
+        && ['click', 'dblclick', 'move', 'down', 'up'].includes(method.name.text)
         && ts.isCallExpression(method.parent) && method.parent.expression === method;
-      if (!mouseClick) reason = 'execute uses unverified coordinate or keyboard addressing';
+      if (!mouseAction) reason = 'execute uses unverified coordinate or keyboard addressing';
     }
     ts.forEachChild(node, visit);
   }

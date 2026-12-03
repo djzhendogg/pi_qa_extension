@@ -303,6 +303,24 @@ test('preserves awaited code around coordinate clicks inside execute', t => {
   ]);
 });
 
+test('replays coordinate hover and drag inside execute without click pauses', t => {
+  const f = fixture(t, [{ operation: 'execute', input: { tab: 7, code: `
+    await browse.hover({ x: 0, y: 30 });
+    await browse.drag({ from: { x: 0, y: 30 }, to: { x: 14.5, y: 80 } });
+    await page.mouse.move(10, 20);
+    await page.mouse.down();
+    await page.mouse.move(80, 90, { steps: 5 });
+    await page.mouse.up();
+    return selected;
+  ` } }]);
+  const r = invokeReplay(f.path, f.dir, { TRACE_CLICK_PAUSES: '1' });
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.deepEqual(JSON.parse(r.report.steps[0].replayed.content[0].text), [
+    { x: 0, y: 30 }, { x: 0, y: 30 }, { x: 14.5, y: 80 },
+    ['move', 10, 20, {}], 'down', ['move', 80, 90, { steps: 5 }], 'up',
+  ]);
+});
+
 test('stops at the target deadline and never dispatches a missing action', t => {
   const f = fixture(t, [{ operation: 'click', input: { tab: 7, selector: '#Missing', timeout: 30 } }]);
   const r = invokeReplay(f.path, f.dir);
