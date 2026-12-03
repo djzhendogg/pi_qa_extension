@@ -22,6 +22,46 @@ function fixture(t: TestContext, steps: Step[]) {
   return { dir, path, events };
 }
 
+test('--tab binds the primary tab while keeping other logical tabs separate', t => {
+  const f = fixture(t, [{}, { logical_tab: 'T2', input: { tab: 8 } }, {}]);
+  const r = invokeReplay(f.path, f.dir, { NO_EXECUTE: '1' }, ['--tab', '42']);
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.deepEqual(r.calls.map(c => [c.name, c.args.tab]), [
+    ['snapshot', 42], ['tabs', undefined], ['snapshot', 100], ['snapshot', 42],
+  ]);
+});
+
+test('--tab targets implicit page actions and screenshots from the first checkpoint', t => {
+  const f = fixture(t, [{ operation: 'execute', input: { code: 'return true;' }, logical_tab: null }]);
+  (f.events.at(-1) as any).report.subtask_results.unshift({ subtask_id: 'S0', status: 'passed' });
+  writeFileSync(f.path, f.events.map(e => JSON.stringify(e)).join('\n') + '\n');
+  const r = invokeReplay(f.path, f.dir, { EXECUTE_ONLY: '1' }, ['--tab', 'caller-tab']);
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.equal(r.report.baseline_screenshot.source, 'working_tab');
+  assert.equal(r.report.checkpoint_screenshots[0].status, 'saved');
+  assert.ok(r.calls.every(c => c.name === 'execute' && c.args.tab === 'caller-tab'));
+});
+
+for (const opener of ['navigate', 'new', 'new-with-url']) {
+  test(`--tab reuses a named tab for the recorded opener: ${opener}`, t => {
+    const url = 'https://example.com/start';
+    const f = fixture(t, [
+      { operation: opener === 'navigate' ? 'navigate' : 'tabs', logical_tab: null,
+        input: opener === 'navigate' ? { url } : { action: 'new', ...(opener === 'new-with-url' ? { url } : {}) } },
+      {},
+    ]);
+    (f.events[2] as any).logical_tab = 'T1';
+    writeFileSync(f.path, f.events.map(e => JSON.stringify(e)).join('\n') + '\n');
+    const r = invokeReplay(f.path, f.dir, { NO_EXECUTE: '1' }, ['--tab', 'caller-tab']);
+    assert.equal(r.status, 0, r.report.stop_reason);
+    if (opener === 'new') assert.equal(r.report.steps[0].execution, 'reused_tab');
+    assert.deepEqual(r.calls.map(c => [c.name, c.args]), [
+      ...(opener === 'new' ? [] : [['navigate', { url, tab: 'caller-tab' }]]),
+      ['snapshot', { tab: 'caller-tab' }],
+    ]);
+  });
+}
+
 test('CLI gives the working page time to load before capturing baseline', t => {
   const f = fixture(t, [
     { operation: 'tabs', input: { action: 'new' } },

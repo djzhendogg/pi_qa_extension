@@ -83,6 +83,13 @@ type ReplayScreenshot = ({ status: 'saved'; path: string } & FrameSelection) |
   { status: 'skipped' | 'failed'; reason: string };
 type CheckpointScreenshot = ReplayScreenshot & { subtask_id: string };
 
+// These page operations may have neither an input tab nor a tab in their recorded response.
+const pageOperations = new Set([
+  'execute', 'navigate', 'snapshot', 'aria_snapshot', 'click', 'fill', 'type', 'press', 'select',
+  'hover', 'drag', 'scroll', 'wait_for', 'dialog', 'upload', 'eval', 'screenshot', 'screenshot_diff',
+  'network', 'console', 'recording', 'emulate', 'webmcp', 'handoff', 'demonstrate', 'close', 'close_tab', 'tab_close',
+]);
+
 export function emptyReplayReport(): ReplayReport {
   return { schema_version: 1, run_id: null, exit_code: 2, verified_verdict: null, original_subtasks: [], steps: [],
     divergences: [], first_divergence: null, last_responded_toolCallId: null, stop_reason: null,
@@ -109,10 +116,11 @@ function checkpointBoundaries(trajectory: Trajectory): Map<number, string[]> {
   return boundaries;
 }
 
-export async function replay(trajectory: Trajectory, transport: BrowseTransport, report: ReplayReport, reportDir: string): Promise<void> {
+export async function replay(trajectory: Trajectory, transport: BrowseTransport, report: ReplayReport, reportDir: string, preparedTab?: Tab): Promise<void> {
   report.run_id = trajectory.run_id;
   report.original_subtasks = trajectory.report.subtask_results ?? [];
   const tabs = new Map<string, Tab>();
+  if (preparedTab !== undefined) tabs.set('T1', preparedTab);
   const replayId = randomUUID();
   const names = new Map<string, string>();
   const freshName = (kind: string, value: unknown): string => {
@@ -131,7 +139,7 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
   };
   const boundaries = checkpointBoundaries(trajectory);
   const canCapture = tools.has('screenshot') || tools.has('execute');
-  let workingTab: Tab | undefined;
+  let workingTab: Tab | undefined = preparedTab;
   let screenshotDir: string | undefined;
   const saveScreenshot = async (tab: Tab | undefined, filename: string): Promise<ReplayScreenshot> => {
     if (tab === undefined) return { status: 'skipped', reason: 'No working replay tab is known' };
@@ -178,7 +186,7 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
   };
   const captureCheckpoints = async (afterCalls: number) => {
     for (const subtask_id of boundaries.get(afterCalls) ?? []) {
-      if (report.baseline_screenshot === null) await captureBaseline();
+      if (report.baseline_screenshot === null) await captureBaseline(preparedTab === undefined ? undefined : workingTab);
       const entries = report.checkpoint_screenshots;
       const filename = `checkpoint-${String(entries.length + 1).padStart(3, '0')}.png`;
       try {
@@ -195,7 +203,7 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
       toolName: call.toolName, input: call.input, logical_tab: call.logical_tab ?? call.outcome.logical_tab,
       recorded: call.outcome.result, execution: 'not_executed' };
     report.steps.push(step);
-    const input = structuredClone(call.input);
+    let input = structuredClone(call.input);
     if ('x' in input || 'y' in input) throw new Error(`Unconfirmed target for ${call.toolCallId}: coordinates have no verified locator`);
     if ('ref' in input) {
       const resolved = call.resolved_ref;
@@ -242,7 +250,22 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
       }
       input.tabs = mapped;
     }
-    if (call.operation === 'tabs') {
+    let operation = call.operation;
+    const outputAlias = call.outcome.logical_tab;
+    if (preparedTab !== undefined && operation === 'tabs' && input.action === 'new' && outputAlias === 'T1') {
+      if (typeof input.url !== 'string' || !input.url) {
+        step.execution = 'reused_tab';
+        workingTab = preparedTab;
+        await captureCheckpoints(index + 1);
+        continue;
+      }
+      operation = 'navigate';
+      input = { tab: preparedTab, url: input.url };
+    } else if (preparedTab !== undefined && input.tab === undefined && pageOperations.has(operation)) {
+      const implicitTab = outputAlias ? tabs.get(outputAlias) : workingTab;
+      if (implicitTab !== undefined) input.tab = implicitTab;
+    }
+    if (operation === 'tabs') {
       if (input.id !== undefined) input.id = freshName('id', input.id);
       if (input.group !== undefined) input.group = freshName('group', input.group);
     }
@@ -259,7 +282,7 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
       const key = typeof input.code === 'string' ? 'code' : 'script';
       input[key] = guardedExecute(input[key] as string);
     }
-    const result = await invoke(call.operation, input, () => { step.execution = 'response_not_received'; });
+    const result = await invoke(operation, input, () => { step.execution = 'response_not_received'; });
     report.last_responded_toolCallId = call.toolCallId;
     if (result.isError && JSON.stringify(result.content).includes(targetFailure)) {
       step.target_response = result;
@@ -273,7 +296,6 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
       report.divergences.push(divergence);
       report.first_divergence ??= divergence;
     }
-    const outputAlias = call.outcome.logical_tab;
     if (outputAlias && !tabs.has(outputAlias)) {
       const tab = resultTab(result);
       if (tab !== undefined) tabs.set(outputAlias, tab);
