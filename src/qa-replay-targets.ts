@@ -1,4 +1,5 @@
 import ts from 'typescript';
+import { missingTargetFromCheck, parseMissingTargetText, sameTargetError, type TargetError } from './qa-target-error.ts';
 
 export const targetFailure = 'QA_REPLAY_UNCONFIRMED_TARGET:';
 
@@ -52,24 +53,45 @@ export function actionSelectors(operation: string, input: Record<string, unknown
 }
 
 /** Guard the native Locator implementation; calculations remain in the original block. */
-export function guardedExecute(code: string): string {
+export function guardedExecute(code: string, expectedError?: TargetError): string {
   const tree = ts.createSourceFile('execute.js', code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS);
   const only = tree.statements.length === 1 ? tree.statements[0] : undefined;
   const body = only && ts.isExpressionStatement(only) ? `return (${only.expression.getText(tree)});` : code;
   return `const __qaReplayGuard = (() => {
     const selectors = ${actionSelectors.toString()};
     const check = ${targetCountCheck.toString()};
+    const missingTarget = ${missingTargetFromCheck.toString()};
+    const parseMissingTarget = ${parseMissingTargetText.toString()};
+    const sameTarget = ${sameTargetError.toString()};
+    const expectedError = ${JSON.stringify(expectedError) ?? 'undefined'};
     const withCoordinateClickPauses = ${withCoordinateClickPauses.toString()};
     let failure = '';
     const stop = reason => { failure = ${JSON.stringify(targetFailure)} + reason; throw new Error(failure); };
-    const confirm = async (locator, timeout) => {
+    const invokeAction = async action => {
+      if (failure) throw new Error(failure);
+      try { return await action(); }
+      catch (error) {
+        const missing = parseMissingTarget(String(error?.message ?? error));
+        if (missing && !sameTarget(expectedError, missing)) stop('unexpected native target error: ' + JSON.stringify(missing));
+        throw error;
+      }
+    };
+    const confirm = async (locator, timeout, allowExpected = true) => {
+      if (failure) throw new Error(failure);
       if (locator._ref || typeof locator._selector !== 'string' || !locator._selector.trim()) {
         stop('locator has no valid selector');
       }
       let result;
       try { result = await check(locator, timeout); }
       catch (error) { stop('could not check locator ' + locator._selector + ': ' + String(error)); }
-      if (result !== 1) stop(result + ': ' + locator._selector);
+      if (result !== 1) {
+        const missing = missingTarget(result, locator._selector);
+        if (allowExpected && missing && expectedError?.kind === missing.kind && expectedError.selector === missing.selector) {
+          // A matching native failure is catchable. Unexpected guard failures remain sticky.
+          throw new Error('No element matches selector "' + locator._selector + '"');
+        }
+        stop(result + ': ' + locator._selector);
+      }
     };
     const prototype = Object.getPrototypeOf(page.locator(':root'));
     const methods = ['click','dblclick','fill','clear','type','pressSequentially','press','selectOption','check','uncheck','setChecked','hover','dragTo','setInputFiles','tap','focus','blur','dispatchEvent','scrollIntoViewIfNeeded'];
@@ -78,9 +100,9 @@ export function guardedExecute(code: string): string {
       if (typeof original !== 'function') continue;
       prototype[name] = async function (...args) {
         const timeout = args.at(-1)?.timeout;
-        await confirm(this, timeout);
-        if (name === 'dragTo' && args[0]) await confirm(args[0], timeout);
-        return original.apply(this, args);
+        await confirm(this, timeout, name !== 'dragTo');
+        if (name === 'dragTo' && args[0]) await confirm(args[0], timeout, false);
+        return invokeAction(() => original.apply(this, args));
       };
     }
     const pagePrototype = Object.getPrototypeOf(page);
@@ -91,7 +113,7 @@ export function guardedExecute(code: string): string {
       pageMethods[name] = async function (selector, ...args) {
         if (typeof selector !== 'string') stop('page action has no verifiable locator');
         await confirm(this.locator(selector), args.at(-1)?.timeout);
-        return original.call(this, selector, ...args);
+        return invokeAction(() => original.call(this, selector, ...args));
       };
     }
     // Browse's Mouse.dblclick delegates to Mouse.click, so both share one pair of pauses.
@@ -118,9 +140,11 @@ export function guardedExecute(code: string): string {
         }
         for (const selector of targets) {
           if (typeof selector !== 'string' || !selector.trim()) stop('browse action has no valid selector');
-          await confirm(page.locator(selector), args.timeout);
+          const allowExpected = targets.length === 1 && name !== 'drag'
+            && !(name === 'fill' && Array.isArray(args.fields));
+          await confirm(page.locator(selector), args.timeout, allowExpected);
         }
-        const result = await original.call(this, args);
+        const result = await invokeAction(() => original.call(this, args));
         if ((name === 'tabs' && args.action === 'new' || name === 'navigate') && result && result.tab !== undefined) allowedTabs.add(String(result.tab));
         return result;
       };

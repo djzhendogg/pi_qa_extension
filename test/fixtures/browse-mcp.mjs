@@ -22,7 +22,10 @@ class Locator {
     }
     return selector.endsWith('nth=0') ? 1 : selector.includes('Ambiguous') ? 2 : 1;
   }
-  async click() { return click(this._selector); }
+  async click() {
+    if (this._selector.includes('Vanish')) throw new Error(`No element matches selector "${this._selector}" (waited 0 ms)`);
+    return click(this._selector);
+  }
   async fill(value) { selected.push(value); }
   async waitFor() { await Promise.resolve(); }
   locator(child) { return locator(this._selector + ' >> ' + child); }

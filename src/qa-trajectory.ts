@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { browseOperation } from './qa-browse-trace.ts';
 import { outputTab, type CatalogTool, type Observation } from './qa-diagnostics.ts';
 import type { ResolvedRef } from './qa-replay-refs.ts';
+import { recordedTargetError, type TargetError } from './qa-target-error.ts';
 
 export type Tab = string | number;
 export interface RecordedCall {
@@ -18,6 +19,7 @@ export interface BrowseResult {
 export interface RecordedResult {
   type: 'result'; toolCallId: string; isError: boolean; result: BrowseResult;
   logical_tab: string | null;
+  target_error?: TargetError;
 }
 export interface Trajectory {
   run_id: string;
@@ -75,7 +77,8 @@ export class QaTrajectory {
       this.tabs.set(call.input.id, logical_tab);
     }
     const result = { content, details, structuredContent, isError, usage } as BrowseResult;
-    this.append({ type: 'result', toolCallId: event.toolCallId, isError, result, logical_tab });
+    this.append({ type: 'result', toolCallId: event.toolCallId, isError, result, logical_tab,
+      target_error: recordedTargetError(result) });
     this.pending.delete(event.toolCallId);
   }
   end(report: unknown): void {

@@ -8,6 +8,7 @@ import type { BrowseResult, RecordedCall, RecordedResult, Trajectory, Tab } from
 import { guardedExecute, actionSelectors, unsupportedScript, targetCheckScript, targetFailure, withCoordinateClickPauses } from './qa-replay-targets.ts';
 import { captureReplayScreenshot, type FrameSelection } from './qa-replay-screenshot.ts';
 import { compactSnapshotSelectors, type ResolvedRef } from './qa-replay-refs.ts';
+import { missingTargetFromCheck, recordedTargetError, sameTargetError } from './qa-target-error.ts';
 
 const snapshotHistoryLimit = 10;
 
@@ -80,6 +81,7 @@ export function readTrajectory(path: string): Trajectory {
       if (!starts.has(event.toolCallId) || results.has(event.toolCallId) || typeof event.isError !== 'boolean'
         || !object(event.result) || !Array.isArray(event.result.content) || event.result.isError !== event.isError) throw new Error('Invalid trajectory result');
       const recorded = event as RecordedResult;
+      recorded.target_error = recordedTargetError(recorded.result);
       results.set(recorded.toolCallId, recorded);
       const source = starts.get(event.toolCallId)!;
       const snapshot = source.logical_tab && snapshots.get(source.logical_tab)?.find(entry => entry.id === recorded.toolCallId);
@@ -224,11 +226,12 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
     }
   };
   await captureCheckpoints(0);
-  for (const [index, call] of trajectory.calls.entries()) {
+  calls: for (const [index, call] of trajectory.calls.entries()) {
     const step: Record<string, any> = { toolCallId: call.toolCallId, subtask_id: call.subtask_id,
       toolName: call.toolName, input: call.input, logical_tab: call.logical_tab ?? call.outcome.logical_tab,
       recorded: call.outcome.result, execution: 'not_executed' };
     report.steps.push(step);
+    const expectedError = call.outcome.target_error;
     let input = structuredClone(call.input);
     if (call.operation !== 'click' && call.operation !== 'hover' && ('x' in input || 'y' in input)) {
       throw new Error(`Unconfirmed target for ${call.toolCallId}: coordinates have no verified locator`);
@@ -315,12 +318,27 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
         code: targetCheckScript(selector, input.timeout) });
       const result = resultValue(check);
       if (check.isError || result !== 1) {
+        const actualError = !check.isError ? missingTargetFromCheck(result, selector) : undefined;
+        // Multi-target operations may have changed state before the recorded error.
+        const singleAction = selectors.length === 1 && call.operation !== 'drag'
+          && !(call.operation === 'fill' && Array.isArray(input.fields));
+        if (singleAction && actualError && sameTargetError(expectedError, actualError)) {
+          step.execution = 'expected_target_error';
+          step.target_error = { ...actualError, source: 'target_check' };
+          step.target_response = check;
+          if (typeof input.tab === 'string' || typeof input.tab === 'number') {
+            workingTab = input.tab;
+            if (report.baseline_screenshot === null) await captureBaseline(workingTab);
+          }
+          await captureCheckpoints(index + 1);
+          continue calls;
+        }
         throw new Error(`Unconfirmed target for ${call.toolCallId} (${selector}): ${String(result)}`);
       }
     }
     if (call.operation === 'execute') {
       const key = typeof input.code === 'string' ? 'code' : 'script';
-      input[key] = guardedExecute(input[key] as string);
+      input[key] = guardedExecute(input[key] as string, expectedError);
     }
     const submit = () => invoke(operation, input, () => { step.execution = 'response_not_received'; });
     const result = operation === 'click' && selectors.length === 0
@@ -334,6 +352,20 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
     }
     step.execution = 'responded';
     step.replayed = result;
+    const actualError = recordedTargetError(result);
+    if (actualError) {
+      step.target_error = { ...actualError, source: 'browse' };
+      if (!sameTargetError(expectedError, actualError)) {
+        throw new Error(`Unexpected target error for ${call.toolCallId}: ${actualError.selector}`);
+      }
+      step.execution = 'expected_target_error';
+      if (typeof input.tab === 'string' || typeof input.tab === 'number') {
+        workingTab = input.tab;
+        if (report.baseline_screenshot === null) await captureBaseline(workingTab);
+      }
+    } else if (expectedError && result.isError) {
+      throw new Error(`Target error mismatch for ${call.toolCallId}: expected missing selector ${expectedError.selector}`);
+    }
     if (result.isError !== call.outcome.isError) {
       const divergence = { toolCallId: call.toolCallId, subtask_id: call.subtask_id };
       report.divergences.push(divergence);

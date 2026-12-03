@@ -7,7 +7,7 @@ import { readTrajectory } from '../src/qa-replay.ts';
 import { invokeReplay } from './helpers/replay.ts';
 
 const ok = (value: unknown = true) => ({ content: [{ type: 'text', text: JSON.stringify(value) }], isError: false });
-type Step = { operation?: string; input?: Record<string, unknown>; isError?: boolean; logical_tab?: string | null; subtask_id?: string };
+type Step = { operation?: string; input?: Record<string, unknown>; isError?: boolean; errorText?: string; logical_tab?: string | null; subtask_id?: string };
 function fixture(t: TestContext, steps: Step[]) {
   const dir = mkdtempSync(join(process.cwd(), '.qa-test-replay-'));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -16,11 +16,130 @@ function fixture(t: TestContext, steps: Step[]) {
   steps.forEach((s, i) => {
     const operation = s.operation ?? 'snapshot';
     events.push({ type: 'call', run_id: 'run', subtask_id: s.subtask_id ?? 'S1', toolCallId: `call-${i}`, toolName: `mcp__browse__${operation}`, operation, input: s.input ?? { tab: 7 }, logical_tab: s.logical_tab === undefined ? 'T1' : s.logical_tab });
-    events.push({ type: 'result', toolCallId: `call-${i}`, isError: s.isError ?? false, result: { ...ok(), isError: s.isError ?? false }, logical_tab: s.logical_tab === undefined ? 'T1' : s.logical_tab });
+    events.push({ type: 'result', toolCallId: `call-${i}`, isError: s.isError ?? false, result: { ...ok(), ...(s.errorText ? { content: [{ type: 'text', text: s.errorText }] } : {}), isError: s.isError ?? false }, logical_tab: s.logical_tab === undefined ? 'T1' : s.logical_tab });
   });
   events.push({ type: 'end', report: { run_id: 'run', subtask_results: [{ subtask_id: 'S1', observation: 'Original observed page', status: 'passed' }] } });
   writeFileSync(path, events.map(e => JSON.stringify(e)).join('\n') + '\n');
   return { dir, path, events };
+}
+
+test('each recorded missing selector permits continuation through repeated corrections', t => {
+  const f = fixture(t, [
+    ...['#Missing', '.WrongName:text-is("some text")'].map(selector => ({ operation: 'click',
+      input: { tab: 7, selector, timeout: 0 }, isError: true,
+      errorText: `No element matches selector "${selector}" (waited 9999 ms)` })),
+    { operation: 'click', input: { tab: 7, selector: '#Save' } },
+  ]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.deepEqual(r.report.steps.map((s: { execution: string }) => s.execution), ['expected_target_error', 'expected_target_error', 'responded']);
+  assert.deepEqual(r.calls.filter(c => c.name === 'click').map(c => c.args.selector), ['#Save']);
+  assert.equal('replayed' in r.report.steps[0], false);
+  assert.equal(r.report.steps[0].target_error.source, 'target_check');
+  assert.equal(r.report.divergences.length, 0);
+  assert.equal(r.report.checkpoint_screenshots.length, 1);
+});
+
+for (const errorText of ['No element matches selector "#Other" (waited 9999 ms)',
+  'No element matches selector: #Missing (waited 100 ms',
+  'No element matches selector: #Missing waited 100 ms)',
+  'Element is not visible: #Missing', 'selector matched 2, expected exactly one',
+  'Business error mentioning No element matches selector "#Missing"']) {
+  test(`unexpected missing target stops instead of matching ${errorText}`, t => {
+    const f = fixture(t, [{ operation: 'click', input: { tab: 7, selector: '#Missing', timeout: 0 },
+      isError: true, errorText }, {}]);
+    const r = invokeReplay(f.path, f.dir);
+    assert.equal(r.status, 2);
+    assert.equal(r.report.steps.length, 1);
+    assert.equal(r.calls.some(c => c.name === 'click'), false);
+  });
+}
+
+test('a formerly missing target is executed if it now exists and reports a status divergence', t => {
+  const f = fixture(t, [{ operation: 'click', input: { tab: 7, selector: '#Save' },
+    isError: true, errorText: 'No element matches selector "#Save" (waited 9999 ms)' }, {}]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 1);
+  assert.equal(r.report.steps[0].execution, 'responded');
+  assert.equal(r.report.steps[1].execution, 'responded');
+});
+
+for (const caught of [false, true]) {
+  test(`execute retains prior effects and ${caught ? 'catches' : 'returns'} an expected target error`, t => {
+    const action = 'await page.locator("#Missing").click({timeout:0});';
+    const f = fixture(t, [{ operation: 'execute', input: { tab: 7,
+      code: `await page.locator("#Save").click(); ${caught ? `try { ${action} } catch (error) { if (!error.message.startsWith("No element matches selector")) throw error; await page.locator("#Recovered").click(); throw error; }` : action}` },
+      isError: true, errorText: 'No element matches selector "#Missing" (waited 9999 ms)' },
+      { operation: 'execute', input: { tab: 7, code: 'return selected;' } }]);
+    const r = invokeReplay(f.path, f.dir);
+    assert.equal(r.status, 0, r.report.stop_reason);
+    assert.deepEqual(JSON.parse(r.report.steps[1].replayed.content[0].text), caught ? ['#Save', '#Recovered'] : ['#Save']);
+    assert.equal(r.report.steps[0].execution, 'expected_target_error');
+  });
+}
+
+test('an unexpected missing target in execute is fatal even if caught', t => {
+  const f = fixture(t, [{ operation: 'execute', input: { tab: 7,
+    code: 'try { await page.locator("#WrongName").click({timeout:0}); } catch {}' }, isError: true,
+    errorText: 'No element matches selector "#Missing" (waited 9999 ms)' }, {}]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 2);
+  assert.equal(r.report.steps.length, 1);
+});
+
+test('a native target disappearance after preflight cannot be swallowed before the expected error', t => {
+  const f = fixture(t, [{ operation: 'execute', input: { tab: 7,
+    code: 'try { await page.locator("#Vanish").click({timeout:0}); } catch {} await page.locator("#Missing").click({timeout:0});' },
+    isError: true, errorText: 'No element matches selector "#Missing" (waited 9999 ms)' }, {}]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 2);
+  assert.equal(r.report.steps.length, 1);
+});
+
+for (const selector of [' #Missing ', '#Missing waited 100 ms']) {
+  test(`execute guard preserves the exact missing selector ${JSON.stringify(selector)}`, t => {
+    const f = fixture(t, [{ operation: 'execute', input: { tab: 7,
+      code: `await page.locator(${JSON.stringify(selector)}).click({timeout:0});` },
+      isError: true, errorText: `No element matches selector "${selector}" (waited 9999 ms)` }, {}]);
+    const r = invokeReplay(f.path, f.dir);
+    assert.equal(r.status, 0, r.report.stop_reason);
+    assert.equal(r.report.steps[1].execution, 'responded');
+  });
+}
+
+for (const operation of ['fill', 'drag', 'execute']) {
+  test(`a matching error cannot skip a potentially partial ${operation} batch`, t => {
+    const input = operation === 'fill' ? { fields: [
+      { selector: '#Save', value: 'changed' }, { selector: '#Missing', value: 'value' },
+    ] } : operation === 'drag' ? { from: '#Save', to: '#Missing' } : {
+      code: 'await browse.drag({from:"#Save",to:"#Missing",timeout:0});',
+    };
+    const f = fixture(t, [{ operation, input: { tab: 7, timeout: 0, ...input }, isError: true,
+      errorText: 'No element matches selector "#Missing" (waited 9999 ms)' }, {}]);
+    const r = invokeReplay(f.path, f.dir);
+    assert.equal(r.status, 2);
+    assert.equal(r.report.steps.length, 1);
+  });
+}
+
+test('a checkpoint after only expected target errors captures the checked working tab', t => {
+  const f = fixture(t, [{ operation: 'click', input: { tab: 7, selector: '#Missing', timeout: 0 },
+    isError: true, errorText: 'No element matches selector "#Missing" (waited 9999 ms)' }]);
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.equal(r.report.checkpoint_screenshots[0].status, 'saved');
+  assert.equal(r.report.baseline_screenshot.source, 'working_tab');
+});
+
+for (const errorText of ['No element matches selector "#Other" (waited 10000 ms)', 'Element is not visible: #Missing']) {
+  test(`a returned error must match the recorded missing target: ${errorText}`, t => {
+    const f = fixture(t, [{ operation: 'execute', input: { tab: 7, code: `throw new Error(${JSON.stringify(errorText)});` },
+      isError: true, errorText: 'No element matches selector "#Missing" (waited 9999 ms)' }, {}]);
+    const r = invokeReplay(f.path, f.dir);
+    assert.equal(r.status, 2);
+    assert.equal(r.report.steps.length, 1);
+    assert.equal(r.report.steps[0].replayed.isError, true);
+  });
 }
 
 test('--tab binds the primary tab while keeping other logical tabs separate', t => {
