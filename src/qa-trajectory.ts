@@ -2,6 +2,7 @@ import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { browseOperation } from './qa-browse-trace.ts';
 import { outputTab, type CatalogTool, type Observation } from './qa-diagnostics.ts';
+import type { ResolvedRef } from './qa-replay-refs.ts';
 
 export type Tab = string | number;
 export interface RecordedCall {
@@ -20,7 +21,7 @@ export interface RecordedResult {
 }
 export interface Trajectory {
   run_id: string;
-  calls: Array<RecordedCall & { outcome: RecordedResult }>;
+  calls: Array<RecordedCall & { outcome: RecordedResult; resolved_ref?: ResolvedRef }>;
   report: Record<string, unknown>;
 }
 

@@ -7,6 +7,7 @@ import { BrowseTransport } from './browse-transport.ts';
 import type { BrowseResult, RecordedCall, RecordedResult, Trajectory, Tab } from './qa-trajectory.ts';
 import { guardedExecute, identifiableSelector, actionSelectors, unsupportedScript, targetCheckScript, targetFailure } from './qa-replay-targets.ts';
 import { captureReplayScreenshot, type FrameSelection } from './qa-replay-screenshot.ts';
+import { compactSnapshotSelectors, type ResolvedRef } from './qa-replay-refs.ts';
 
 function object(value: unknown): value is Record<string, any> { return !!value && typeof value === 'object' && !Array.isArray(value); }
 export function readTrajectory(path: string): Trajectory {
@@ -23,6 +24,8 @@ export function readTrajectory(path: string): Trajectory {
   const calls: RecordedCall[] = [];
   const starts = new Map<string, RecordedCall>();
   const results = new Map<string, RecordedResult>();
+  const snapshots = new Map<string, { id: string; selectors?: Map<string, string> }>();
+  const resolvedRefs = new Map<string, ResolvedRef>();
   for (const event of events) {
     if (!object(event) || typeof event.toolCallId !== 'string' || (event.logical_tab !== null && typeof event.logical_tab !== 'string')) throw new Error('Invalid trajectory record');
     if (event.type === 'call') {
@@ -35,14 +38,35 @@ export function readTrajectory(path: string): Trajectory {
       }))) throw new Error('Invalid trajectory tab bindings');
       starts.set(event.toolCallId, event as RecordedCall);
       calls.push(event as RecordedCall);
+      const tab = event.logical_tab;
+      if (event.operation === 'snapshot' && tab) snapshots.set(tab, { id: event.toolCallId });
+      else if (['snapshot', 'aria_snapshot', 'navigate', 'close', 'close_tab', 'tab_close'].includes(event.operation)) {
+        if (tab) snapshots.delete(tab);
+        else snapshots.clear();
+      } else if (['execute', 'eval', 'session_new', 'session_use', 'session_reset', 'session_delete', 'session_adopt'].includes(event.operation)
+        || event.operation === 'tabs' && event.input.action === 'close') snapshots.clear();
+      const ref = event.input.ref;
+      if (tab && typeof ref === 'string') {
+        const snapshot = snapshots.get(tab);
+        const selector = snapshot?.selectors?.get(ref.replace(/^@/, ''));
+        if (snapshot && selector) resolvedRefs.set(event.toolCallId, { ref, selector, snapshot_tool_call_id: snapshot.id });
+      }
     } else if (event.type === 'result') {
       if (!starts.has(event.toolCallId) || results.has(event.toolCallId) || typeof event.isError !== 'boolean'
         || !object(event.result) || !Array.isArray(event.result.content) || event.result.isError !== event.isError) throw new Error('Invalid trajectory result');
-      results.set(event.toolCallId, event as RecordedResult);
+      const recorded = event as RecordedResult;
+      results.set(recorded.toolCallId, recorded);
+      const source = starts.get(event.toolCallId)!;
+      const snapshot = source.logical_tab && snapshots.get(source.logical_tab);
+      if (snapshot && snapshot.id === event.toolCallId && recorded.logical_tab === source.logical_tab) {
+        snapshot.selectors = compactSnapshotSelectors(source, recorded.result);
+      }
     } else throw new Error('Unknown trajectory record');
   }
   if (calls.length !== results.size) throw new Error('Incomplete trajectory: call has no result');
-  return { run_id: head.run_id, calls: calls.map(call => ({ ...call, outcome: results.get(call.toolCallId)! })), report: end.report };
+  return { run_id: head.run_id, calls: calls.map(call => ({
+    ...call, outcome: results.get(call.toolCallId)!, resolved_ref: resolvedRefs.get(call.toolCallId),
+  })), report: end.report };
 }
 
 export interface ReplayReport {
@@ -172,7 +196,17 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
       recorded: call.outcome.result, execution: 'not_executed' };
     report.steps.push(step);
     const input = structuredClone(call.input);
-    if ('ref' in input || 'x' in input || 'y' in input) throw new Error(`Unconfirmed target for ${call.toolCallId}: ref or coordinates have no verified locator`);
+    if ('x' in input || 'y' in input) throw new Error(`Unconfirmed target for ${call.toolCallId}: coordinates have no verified locator`);
+    if ('ref' in input) {
+      const resolved = call.resolved_ref;
+      if (!resolved || call.operation === 'drag'
+        || !actionSelectors(call.operation, { ...input, selector: resolved.selector }).length) {
+        throw new Error(`Unconfirmed target for ${call.toolCallId}: ref ${String(input.ref)} has no verified locator in the current recorded snapshot`);
+      }
+      delete input.ref;
+      input.selector = resolved.selector;
+      step.resolved_target = resolved;
+    }
     if (call.operation === 'execute') {
       const code = input.code ?? input.script;
       if (typeof code !== 'string') throw new Error('execute has no JavaScript block');

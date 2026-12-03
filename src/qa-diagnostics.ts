@@ -56,7 +56,7 @@ function mcpText(value: unknown): string[] {
   });
 }
 
-export function browseResultTexts(event: Observation): string[] {
+export function browseResultTexts(event: Pick<Observation, 'content' | 'structuredContent'>): string[] {
   const structuredTexts = mcpText(event.structuredContent);
   const texts = structuredTexts.length ? structuredTexts : mcpText(event);
   // A proxy can serialize the entire MCP result as a text block.

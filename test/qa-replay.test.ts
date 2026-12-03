@@ -350,6 +350,47 @@ test('selector and scope survive a new tab; execute returns and errors retain se
   assert.equal(r.report.steps[1].input.code, code);
 });
 
+test('resolves a recorded compact ref in its own tab and dispatches a selector', t => {
+  const f = fixture(t, [
+    { operation: 'snapshot', input: { tab: 7, within: '#filters' } },
+    { operation: 'snapshot', input: { tab: 8 }, logical_tab: 'T2' },
+    { operation: 'click', input: { tab: 7, ref: '@e14' } },
+  ]);
+  (f.events[2] as any).result.content[0].text = JSON.stringify({
+    content: [{ type: 'text', text: 'Tab: 7\n- button "text" [ref=e14]' }],
+  });
+  (f.events[4] as any).result.content[0].text = '- button "different" [ref=e14]';
+  writeFileSync(f.path, f.events.map(e => JSON.stringify(e)).join('\n') + '\n');
+  const r = invokeReplay(f.path, f.dir);
+  assert.equal(r.status, 0, r.report.stop_reason);
+  const selector = '#filters >> internal:role=button[name="text"s]';
+  assert.deepEqual(r.calls.find(c => c.name === 'click').args, { tab: 100, selector });
+  assert.deepEqual(r.report.steps[2].resolved_target, { ref: '@e14', selector, snapshot_tool_call_id: 'call-0' });
+});
+
+for (const scenario of ['ambiguous', 'navigated', 'late', 'delta', 'replaced', 'iframe', 'ambiguous replay']) {
+  test(`stops before clicking a compact ref with ${scenario} evidence`, t => {
+    const snapshot: Step = { operation: 'snapshot', input: { tab: 7 } };
+    const click: Step = { operation: 'click', input: { tab: 7, ref: 'e14' } };
+    const extra: Step[] = scenario === 'navigated' ? [{ operation: 'navigate', input: { tab: 7, url: 'https://example.com' } }]
+      : scenario === 'replaced' ? [snapshot] : [];
+    if (scenario === 'delta') snapshot.input!.delta = true;
+    const f = fixture(t, [snapshot, ...extra, click]);
+    (f.events[2] as any).result.content[0].text = scenario === 'ambiguous'
+      ? '- button "text" [ref=e14]\n- button "text" [ref=e22]'
+      : scenario === 'ambiguous replay' ? '- button "Ambiguous" [ref=e14]'
+      : scenario === 'iframe' ? '- iframe "embedded"\n  - button "text" [ref=e14]'
+      : '- button "text" [ref=e14]';
+    if (scenario === 'late') [f.events[2], f.events[3]] = [f.events[3], f.events[2]];
+    if (scenario === 'replaced') (f.events[4] as any).result.content[0].text = '- button "text" [ref=e99]';
+    writeFileSync(f.path, f.events.map(e => JSON.stringify(e)).join('\n') + '\n');
+    const r = invokeReplay(f.path, f.dir);
+    assert.equal(r.status, 2, r.report.stop_reason);
+    assert.equal(r.calls.some(c => c.name === 'click'), false);
+    assert.match(r.report.stop_reason, scenario === 'ambiguous replay' ? /matched 2/ : /unconfirmed target.*e14/i);
+  });
+}
+
 test('old refs inside execute are rejected before the block is submitted', t => {
   const f = fixture(t, [{ operation: 'execute', input: { tab: 7, code: 'await ref("e12").click(); return true;' } }]);
   const r = invokeReplay(f.path, f.dir);
