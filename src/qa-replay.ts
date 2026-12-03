@@ -43,7 +43,7 @@ export function readTrajectory(path: string): Trajectory {
       else if (['snapshot', 'aria_snapshot', 'navigate', 'close', 'close_tab', 'tab_close'].includes(event.operation)) {
         if (tab) snapshots.delete(tab);
         else snapshots.clear();
-      } else if (['execute', 'eval', 'session_new', 'session_use', 'session_reset', 'session_delete', 'session_adopt'].includes(event.operation)
+      } else if (['execute', 'session_new', 'session_use', 'session_reset', 'session_delete', 'session_adopt'].includes(event.operation)
         || event.operation === 'tabs' && event.input.action === 'close') snapshots.clear();
       const ref = event.input.ref;
       if (tab && typeof ref === 'string') {

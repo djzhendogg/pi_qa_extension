@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test, type TestContext } from 'node:test';
+import { readTrajectory } from '../src/qa-replay.ts';
 import { invokeReplay } from './helpers/replay.ts';
 
 const ok = (value: unknown = true) => ({ content: [{ type: 'text', text: JSON.stringify(value) }], isError: false });
@@ -406,6 +407,24 @@ test('resolves a recorded compact ref in its own tab and dispatches a selector',
   const selector = '#filters >> internal:role=button[name="text"s]';
   assert.deepEqual(r.calls.find(c => c.name === 'click').args, { tab: 100, selector });
   assert.deepEqual(r.report.steps[2].resolved_target, { ref: '@e14', selector, snapshot_tool_call_id: 'call-0' });
+});
+
+test('resolves a compact ref after eval from the latest snapshot of the same tab', t => {
+  const f = fixture(t, [
+    { operation: 'snapshot', input: { tab: 7 } },
+    { operation: 'snapshot', input: { tab: 7 } },
+    { operation: 'snapshot', input: { tab: 8 }, logical_tab: 'T2' },
+    { operation: 'eval', input: { tab: 7, expression: 'document.title' } },
+    { operation: 'click', input: { tab: 7, ref: 'e14' } },
+  ]);
+  (f.events[2] as any).result.content[0].text = '- button "Old" [ref=e14]';
+  (f.events[4] as any).result.content[0].text = '- button "Current" [ref=e14]';
+  (f.events[6] as any).result.content[0].text = '- button "Other tab" [ref=e14]';
+  writeFileSync(f.path, f.events.map(e => JSON.stringify(e)).join('\n') + '\n');
+
+  assert.deepEqual(readTrajectory(f.path).calls[4].resolved_ref, {
+    ref: 'e14', selector: 'internal:role=button[name="Current"s]', snapshot_tool_call_id: 'call-1',
+  });
 });
 
 for (const scenario of ['ambiguous', 'navigated', 'late', 'delta', 'replaced', 'iframe', 'ambiguous replay']) {
