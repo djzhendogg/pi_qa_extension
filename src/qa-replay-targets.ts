@@ -67,7 +67,20 @@ export function targetCheckScript(selector: string, timeout: unknown): string {
     + '), ' + (JSON.stringify(timeout) ?? 'undefined') + ');';
 }
 
+// Also embedded in Browse execute, where only standard JavaScript timers are available.
+export async function withCoordinateClickPauses<T>(click: () => Promise<T>): Promise<T> {
+  const pauseMs = 2_000;
+  await new Promise(resolve => setTimeout(resolve, pauseMs));
+  try {
+    return await click();
+  } finally {
+    await new Promise(resolve => setTimeout(resolve, pauseMs));
+  }
+}
+
 export function actionSelectors(operation: string, input: Record<string, unknown>): unknown[] {
+  if (operation === 'click' && Number.isFinite(input.x) && Number.isFinite(input.y)
+    && input.selector === undefined && input.ref === undefined) return [];
   if (operation === 'drag') return [input.from, input.to].map(value =>
     value && typeof value === 'object' && !Array.isArray(value)
       ? 'ref' in value || 'x' in value || 'y' in value ? undefined : (value as Record<string, unknown>).selector
@@ -86,6 +99,7 @@ export function guardedExecute(code: string): string {
     const identifiable = ${identifiableSelector.toString()};
     const selectors = ${actionSelectors.toString()};
     const check = ${targetCountCheck.toString()};
+    const withCoordinateClickPauses = ${withCoordinateClickPauses.toString()};
     let failure = '';
     const stop = reason => { failure = ${JSON.stringify(targetFailure)} + reason; throw new Error(failure); };
     const confirm = async (locator, timeout) => {
@@ -120,6 +134,15 @@ export function guardedExecute(code: string): string {
         return original.call(this, selector, ...args);
       };
     }
+    // Browse's Mouse.dblclick delegates to Mouse.click, so both share one pair of pauses.
+    const mousePrototype = page.mouse && Object.getPrototypeOf(page.mouse);
+    const mouse = mousePrototype?.click ? mousePrototype : page.mouse;
+    if (typeof mouse?.click === 'function') {
+      const click = mouse.click;
+      mouse.click = function (...args) {
+        return withCoordinateClickPauses(() => click.apply(this, args));
+      };
+    }
     const allowedTabs = new Set(page._tab === undefined ? [] : [String(page._tab)]);
     for (const name of Object.keys(browse)) {
       const original = browse[name];
@@ -129,7 +152,11 @@ export function guardedExecute(code: string): string {
         if (args.windowOf !== undefined && !allowedTabs.has(String(args.windowOf))) stop('browse operation has an unmapped window reference');
         if (args.id !== undefined || args.group !== undefined || args.tabs !== undefined) stop('browse operation has unsupported tab addressing');
         if (args.ref) stop('browse operation uses an unresolved snapshot ref');
-        for (const selector of selectors(name, args)) {
+        const targets = selectors(name, args);
+        if (name === 'click' && targets.length === 0) {
+          return withCoordinateClickPauses(() => original.call(this, args));
+        }
+        for (const selector of targets) {
           if (typeof selector !== 'string') stop('browse action has no verifiable locator');
           await confirm(page.locator(selector), args.timeout);
         }
@@ -158,7 +185,11 @@ export function unsupportedScript(code: string): string | undefined {
       reason = 'execute contains explicit physical tab addressing; use the supplied page';
     }
     if (ts.isPropertyAccessExpression(node) && ['mouse', 'keyboard', 'touchscreen'].includes(node.name.text)) {
-      reason = 'execute uses unverified coordinate or keyboard addressing';
+      const method = node.parent;
+      const mouseClick = node.name.text === 'mouse' && ts.isPropertyAccessExpression(method)
+        && ['click', 'dblclick'].includes(method.name.text)
+        && ts.isCallExpression(method.parent) && method.parent.expression === method;
+      if (!mouseClick) reason = 'execute uses unverified coordinate or keyboard addressing';
     }
     ts.forEachChild(node, visit);
   }

@@ -246,6 +246,56 @@ for (const executeOnly of [false, true]) {
   });
 }
 
+for (const executeOnly of [false, true]) {
+  test(`replays coordinate clicks between recorded waits (execute-only: ${executeOnly})`, t => {
+    const before = { selector: '#menu', state: 'visible', timeout: 350 };
+    const after = { selector: '#spinner', state: 'hidden', timeout: 800 };
+    const point = { x: 0, y: 80.5, button: 'right' };
+    const f = fixture(t, [
+      { operation: 'wait_for', input: { tab: 7, ...before } },
+      { operation: 'click', input: { tab: 7, ...point } },
+      { operation: 'wait_for', input: { tab: 7, ...after } },
+      { operation: 'execute', input: { tab: 7, code: 'return selected;' } },
+    ]);
+    const r = invokeReplay(f.path, f.dir, executeOnly ? { EXECUTE_ONLY: '1' } : {});
+    assert.equal(r.status, 0, r.report.stop_reason);
+    assert.deepEqual(JSON.parse(r.report.steps[3].replayed.content[0].text), [{ tab: 100, ...point }]);
+    const clickIndex = r.calls.findIndex(c => executeOnly
+      ? c.name === 'execute' && c.args.code.startsWith('return await browse["click"]')
+      : c.name === 'click');
+    assert.ok(clickIndex > 0);
+    const clickedAt = r.calls[clickIndex].receivedAt;
+    assert.ok(clickedAt - r.calls[clickIndex - 1].receivedAt >= 1950, 'pause before coordinate click');
+    assert.ok(r.calls[clickIndex + 1].receivedAt - clickedAt >= 1950, 'pause after coordinate click');
+    if (!executeOnly) {
+      assert.deepEqual(r.calls.filter(c => ['click', 'wait_for'].includes(c.name)).map(c => [c.name, c.args]), [
+        ['wait_for', { tab: 100, ...before }], ['click', { tab: 100, ...point }], ['wait_for', { tab: 100, ...after }],
+      ]);
+    }
+  });
+}
+
+test('preserves awaited code around coordinate clicks inside execute', t => {
+  const f = fixture(t, [{ operation: 'execute', input: { tab: 7, code: `
+    await new Promise(resolve => setTimeout(() => { selected.push('ready'); resolve(); }, 5));
+    await page.mouse.click(10, 20);
+    await browse.click({ x: 0, y: 30 });
+    await page.mouse.dblclick(20, 40);
+    await browse.click({ selector: '#save' });
+    await new Promise(resolve => setTimeout(() => { selected.push('done'); resolve(); }, 5));
+    return selected;
+  ` } }]);
+  const r = invokeReplay(f.path, f.dir, { TRACE_CLICK_PAUSES: '1' });
+  assert.equal(r.status, 0, r.report.stop_reason);
+  assert.deepEqual(JSON.parse(r.report.steps[0].replayed.content[0].text), [
+    'ready',
+    'waited 2s', { x: 10, y: 20 }, 'waited 2s',
+    'waited 2s', { x: 0, y: 30 }, 'waited 2s',
+    'waited 2s', { x: 20, y: 40, clickCount: 2 }, 'waited 2s',
+    '#save', 'done',
+  ]);
+});
+
 test('stops at the target deadline and never dispatches a missing action', t => {
   const f = fixture(t, [{ operation: 'click', input: { tab: 7, selector: '#Missing', timeout: 30 } }]);
   const r = invokeReplay(f.path, f.dir);

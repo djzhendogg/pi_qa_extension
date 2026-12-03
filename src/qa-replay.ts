@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { outputTab } from './qa-diagnostics.ts';
 import { BrowseTransport } from './browse-transport.ts';
 import type { BrowseResult, RecordedCall, RecordedResult, Trajectory, Tab } from './qa-trajectory.ts';
-import { guardedExecute, identifiableSelector, actionSelectors, unsupportedScript, targetCheckScript, targetFailure } from './qa-replay-targets.ts';
+import { guardedExecute, identifiableSelector, actionSelectors, unsupportedScript, targetCheckScript, targetFailure, withCoordinateClickPauses } from './qa-replay-targets.ts';
 import { captureReplayScreenshot, type FrameSelection } from './qa-replay-screenshot.ts';
 import { compactSnapshotSelectors, type ResolvedRef } from './qa-replay-refs.ts';
 
@@ -204,7 +204,9 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
       recorded: call.outcome.result, execution: 'not_executed' };
     report.steps.push(step);
     let input = structuredClone(call.input);
-    if ('x' in input || 'y' in input) throw new Error(`Unconfirmed target for ${call.toolCallId}: coordinates have no verified locator`);
+    if (call.operation !== 'click' && ('x' in input || 'y' in input)) {
+      throw new Error(`Unconfirmed target for ${call.toolCallId}: coordinates have no verified locator`);
+    }
     if ('ref' in input) {
       const resolved = call.resolved_ref;
       if (!resolved || call.operation === 'drag'
@@ -282,7 +284,10 @@ export async function replay(trajectory: Trajectory, transport: BrowseTransport,
       const key = typeof input.code === 'string' ? 'code' : 'script';
       input[key] = guardedExecute(input[key] as string);
     }
-    const result = await invoke(operation, input, () => { step.execution = 'response_not_received'; });
+    const submit = () => invoke(operation, input, () => { step.execution = 'response_not_received'; });
+    const result = operation === 'click' && selectors.length === 0
+      ? await withCoordinateClickPauses(submit)
+      : await submit();
     report.last_responded_toolCallId = call.toolCallId;
     if (result.isError && JSON.stringify(result.content).includes(targetFailure)) {
       step.target_response = result;

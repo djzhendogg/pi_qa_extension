@@ -30,14 +30,19 @@ class Locator {
   async getAttribute() { return '/orders/' + created; }
 }
 function locator(selector) { return new Locator(selector); }
-function click(selector) {
-  if (selector.includes('Late') && (counts.get(selector.replace(/ >> nth=0$/, '')) ?? 0) < 3) {
+function click(target) {
+  if (typeof target === 'string' && target.includes('Late') && (counts.get(target.replace(/ >> nth=0$/, '')) ?? 0) < 3) {
     throw new Error('Clicked before the target appeared');
   }
-  selected.push(selector);
+  selected.push(target);
   return true;
 }
+class Mouse {
+  async click(x, y, options = {}) { return click({ x, y, ...options }); }
+  async dblclick(x, y, options = {}) { return this.click(x, y, { ...options, clickCount: 2 }); }
+}
 class Page {
+  mouse = new Mouse();
   constructor() { this._tab = 100; }
   locator(selector) { return locator(selector); }
   async click(selector) { return this.locator(selector).first().click(); }
@@ -57,7 +62,13 @@ class Page {
   async screenshot() { return captures++ && pageChange ? readyImage : image; }
 }
 const page = new Page();
-const prototypes = [Page.prototype, Locator.prototype].map(prototype => [prototype, Object.getOwnPropertyDescriptors(prototype)]);
+const prototypes = [Page.prototype, Locator.prototype, Mouse.prototype].map(prototype => [prototype, Object.getOwnPropertyDescriptors(prototype)]);
+function scriptTimeout(callback, ms, ...args) {
+  if (process.env.TRACE_CLICK_PAUSES && ms === 2000) {
+    return setTimeout(() => { selected.push('waited 2s'); callback(...args); }, 1);
+  }
+  return setTimeout(callback, ms, ...args);
+}
 for await (const line of createInterface({ input: process.stdin })) {
   const req = JSON.parse(line);
   if (!('id' in req)) continue;
@@ -82,13 +93,13 @@ for await (const line of createInterface({ input: process.stdin })) {
       else if (name === 'execute') {
         value = await vm.runInNewContext(`(async () => { ${args.code} })()`, { page, browse: {
           async snapshot(input) { return { tab: input.tab }; },
-          async click(input) { return click(input.selector); },
+          async click(input) { return click(input.selector ?? input); },
           async press(input) { selected.push(input.key); return true; },
           async drag(input) { selected.push(input.from, input.to); return true; },
           async navigate(input) { selected.push(input.tab); return input; },
           async tabs(input) { selected.push(input.tab); return input; },
           async wait_for() { return 'condition met'; },
-        }, selected, created, ref() { throw new Error('stale ref executed'); }, setTimeout });
+        }, selected, created, ref() { throw new Error('stale ref executed'); }, setTimeout: scriptTimeout });
       } else if (args.error) throw new Error('returned Browse timeout');
       else if (name === 'navigate') value = { tab: args.tab ?? nextTab++, url: args.url };
       else {
@@ -96,7 +107,7 @@ for await (const line of createInterface({ input: process.stdin })) {
           pageChange = process.env.CHECKPOINT_PAGE_CHANGE;
           captures = 0;
         }
-        if (name === 'click') click(args.selector);
+        if (name === 'click') click(args.selector ?? args);
         value = { tab: args.tab, selected: args.selector, waited: name === 'wait_for' };
       }
       const attachment = value?.image ?? value;
